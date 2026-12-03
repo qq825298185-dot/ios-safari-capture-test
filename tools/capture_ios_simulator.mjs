@@ -13,6 +13,8 @@ const local = 'http://127.0.0.1:8770'
 const journal = '/eight-journal'
 const contact = '/contact/for-all'
 const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
+const targetDevice = process.env.IOS_SIMULATOR_DEVICE || 'iPhone 16'
+const [portraitWidth, portraitHeight] = targetDevice === 'iPhone 17' ? [402, 874] : [393, 852]
 const caseFilter = process.env.CAPTURE_CASE || 'all'
 const includeLocal = process.env.INCLUDE_LOCAL === 'true'
 const relayHeaders = new Set(['range', 'rsc', 'next-router-state-tree', 'next-url',
@@ -73,10 +75,10 @@ function chooseDevice(devices) {
     (!pinnedRuntime || key === pinnedRuntime)).sort((a, b) =>
     b.localeCompare(a, undefined, { numeric: true }))
   for (const runtime of runtimes) {
-    const device = devices[runtime].find(d => d.isAvailable && d.name === 'iPhone 16')
+    const device = devices[runtime].find(d => d.isAvailable && d.name === targetDevice)
     if (device) return { ...device, runtime }
   }
-  throw new Error(`No available iPhone 16 Simulator for ${pinnedRuntime || 'an installed runtime'}`)
+  throw new Error(`No available ${targetDevice} Simulator for ${pinnedRuntime || 'an installed runtime'}`)
 }
 if (process.argv.includes('--select-device')) {
   console.log(JSON.stringify(chooseDevice(JSON.parse(readFileSync(0, 'utf8')).devices)))
@@ -171,7 +173,7 @@ FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows)
 async function recognize(file) {
   return JSON.parse(await run(ocrBin, [join(out, `${file}.png`)], 45_000))
 }
-const portraitPoint = row => [Math.round(row.x * 393), Math.round(row.y * 852)]
+const portraitPoint = row => [Math.round(row.x * portraitWidth), Math.round(row.y * portraitHeight)]
 const journalTitle = /EIGHT\s*JOURNAL|^JOURNAL$|お知らせ\s*一覧/i
 const tourText = /View Bookmarks|Share Menu|Open Tabs|You can now view these items/i
 const hasTour = rows => rows.some(row => tourText.test(row.text))
@@ -184,11 +186,14 @@ async function closeTip(file, rows) {
   if (!hasTour(rows)) return 'not observed'
   // This point was read from the first-launch Safari tip on iPhone 16 / iOS 26.2.
   // Plain automatic AXe tap translated through hit testing and failed in both prior runs.
+  const x = portraitWidth - 37
+  const title = rows.find(row => /View Bookmarks/i.test(row.text))
+  const y = title ? Math.round(title.y * portraitHeight) : portraitHeight - 254
   const actions = [
-    ['raw touch', () => tap(356, 598)],
+    ['raw touch', () => tap(x, y)],
     ['short held touch with Simulator open', async () => {
       await foregroundSimulator()
-      await axe('tap', '-x', '356', '-y', '598', '--hold', '0.08')
+      await axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')
     }],
     ['Escape', () => axe('key', '41')],
   ]

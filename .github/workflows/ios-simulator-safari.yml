@@ -16,15 +16,23 @@ on:
           - keyboards
           - landscape
           - preflight
+      runner_profile:
+        description: "Original iPhone 16 baseline or the environment validated by the AXe release"
+        type: choice
+        default: baseline
+        options:
+          - baseline
+          - axe-validated
 permissions:
   contents: read
 jobs:
   capture:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner_profile == 'axe-validated' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 55
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
-      IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
+      DEVELOPER_DIR: ${{ inputs.runner_profile == 'axe-validated' && '/Applications/Xcode_26.5.app/Contents/Developer' || '/Applications/Xcode_26.2.app/Contents/Developer' }}
+      IOS_SIMULATOR_RUNTIME: ${{ inputs.runner_profile == 'axe-validated' && 'com.apple.CoreSimulator.SimRuntime.iOS-26-5' || 'com.apple.CoreSimulator.SimRuntime.iOS-26-2' }}
+      IOS_SIMULATOR_DEVICE: ${{ inputs.runner_profile == 'axe-validated' && 'iPhone 17' || 'iPhone 16' }}
       INCLUDE_LOCAL: ${{ inputs.include_local }}
       CAPTURE_CASE: ${{ inputs.capture_case }}
     steps:
