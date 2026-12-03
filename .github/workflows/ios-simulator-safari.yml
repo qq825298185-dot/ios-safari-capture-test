@@ -17,6 +17,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
       INCLUDE_LOCAL: ${{ inputs.include_local }}
+      APPIUM_SERVER_PORT: '4723'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -37,6 +38,28 @@ jobs:
         run: |
           xcodebuild -version
           xcrun --sdk iphonesimulator --show-sdk-version
+          mkdir -p evidence/ios-simulator
+          appium_log=evidence/ios-simulator/appium.log
+          node "$RUNNER_TEMP/eight-ios-npm/node_modules/appium/index.js" server \
+            --address 127.0.0.1 --port "$APPIUM_SERVER_PORT" >"$appium_log" 2>&1 &
+          appium_pid=$!
+          trap 'kill "$appium_pid" 2>/dev/null || true; wait "$appium_pid" 2>/dev/null || true' EXIT
+          ready=false
+          for attempt in {1..90}; do
+            if ! kill -0 "$appium_pid" 2>/dev/null; then break; fi
+            if curl --fail --silent --max-time 2 \
+              "http://127.0.0.1:$APPIUM_SERVER_PORT/status" >evidence/ios-simulator/appium-status.json; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            echo 'Appium failed to listen before Simulator boot'
+            tail -n 60 "$appium_log"
+            exit 1
+          fi
+          echo 'Appium is listening; booting the Simulator'
           node tools/capture_ios_simulator.mjs
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

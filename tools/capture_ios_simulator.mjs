@@ -10,7 +10,8 @@ const journal = '/eight-journal'
 const contact = '/contact/for-all'
 const original = 'https://eightdesign.co.jp'
 const local = 'http://127.0.0.1:8770'
-const port = '4723'
+const externalAppiumPort = process.env.APPIUM_SERVER_PORT
+const port = externalAppiumPort || '4723'
 const useLocal = process.env.INCLUDE_LOCAL === 'true'
 const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
 
@@ -50,6 +51,7 @@ console.log(`Booting ${device.name} on iOS ${platformVersion} using ${log.xcode.
 if (device.state !== 'Booted') deviceCall('boot')
 deviceCall('bootstatus', '-b')
 deviceCall('status_bar', 'override', '--time', '9:41')
+console.log('Simulator boot completed')
 
 function start(bin, args, logName) {
   const p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -70,7 +72,8 @@ async function until(f, message, timeout = 35_000) {
   throw new Error(message, { cause })
 }
 
-const appium = start('appium', ['server', '--address', '127.0.0.1', '--port', port, '--log-level', 'info', '--log-no-colors'], 'appium.log')
+const appium = externalAppiumPort ? undefined
+  : start('appium', ['server', '--address', '127.0.0.1', '--port', port], 'appium.log')
 let sid
 let preview
 async function api(path, verb = 'GET', body, timeout = 40_000) {
@@ -195,7 +198,12 @@ try {
     preview = start('python3', ['-X', 'utf8', 'serve.py', '--port', '8770'], 'preview.log')
     await until(async () => (await fetch(local + journal, { signal: AbortSignal.timeout(2500) })).ok, 'Preview not listening')
   }
-  await until(() => api('/status', 'GET', undefined, 2500), 'Appium not ready')
+  await until(async () => (await api('/status', 'GET', undefined, 2500)).ready, 'Appium not ready')
+  // Capture proof that the Simulator displayed Safari even if WebDriverAgent cannot start.
+  // This PNG is only a startup check; the two videos still require interaction.
+  deviceCall('openurl', original + journal)
+  await sleep(3500)
+  screenshot(join(out, 'original-safari-startup.png'))
   console.log('Opening XCUITest session')
   const session = await api('/session', 'POST', { capabilities: { alwaysMatch: {
     platformName: 'iOS', 'appium:platformVersion': platformVersion,
@@ -233,5 +241,5 @@ try {
 } finally {
   if (sid) await wd('', 'DELETE', undefined, 12_000).catch(() => {})
   preview?.kill()
-  appium.kill()
+  appium?.kill()
 }
