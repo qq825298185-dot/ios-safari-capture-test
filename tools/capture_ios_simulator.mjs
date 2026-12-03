@@ -55,7 +55,7 @@ for (let attempt = 1; attempt <= 3; attempt++) {
 const sim = (command, ...args) => run('xcrun', ['simctl', command, device.udid, ...args], 220_000)
 const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ...args], 25_000)
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
-const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y))
+const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'physical')
 const swipe = (from, to) => axe('swipe', '--start-x', '8', '--start-y', String(from), '--end-x', '8', '--end-y', String(to), '--duration', '0.23')
 const tmp = process.env.RUNNER_TEMP || '/tmp'
 const ocrBin = join(tmp, 'eight-safari-ocr')
@@ -116,15 +116,35 @@ async function recognize(file) {
 const portraitPoint = row => [Math.round(row.x * 393), Math.round(row.y * 852)]
 const journalTitle = /EIGHT\s*JOURNAL|^JOURNAL$|お知らせ\s*一覧/i
 const tourText = /View Bookmarks|Share Menu|Open Tabs|You can now view these items/i
+const hasTour = rows => rows.some(row => tourText.test(row.text))
+async function foregroundSimulator() {
+  const app = join(process.env.DEVELOPER_DIR, 'Applications/Simulator.app')
+  await run('open', ['-a', app, '--args', '-CurrentDeviceUDID', device.udid], 35_000)
+  await sleep(1800)
+}
 async function closeTip(file, rows) {
-  if (!rows.some(row => tourText.test(row.text))) return rows
-  // This point was read from the first-launch Safari tip on this exact iPhone 16 / iOS 26.2 portrait screen.
-  await tap(356, 598)
-  await sleep(600)
-  await snap(file)
-  const after = await recognize(file)
-  if (after.some(row => tourText.test(row.text))) throw new Error('Safari tip still present')
-  return after
+  if (!hasTour(rows)) return 'not observed'
+  // This point was read from the first-launch Safari tip on iPhone 16 / iOS 26.2.
+  // Plain automatic AXe tap translated through hit testing and failed in both prior runs.
+  const actions = [
+    ['raw touch', () => tap(356, 598)],
+    ['short held touch', () => axe('tap', '-x', '356', '-y', '598', '--hold', '0.08')],
+    ['Escape', () => axe('key', '41')],
+  ]
+  await snap(`${file}-tip-before`)
+  for (const [i, [name, action]] of actions.entries()) {
+    try { await action() } catch (e) { console.error(`${name}: ${e.message}`) }
+    const checkpoint = `${file}-tip-attempt-${i+1}`
+    await sleep(800)
+    await snap(checkpoint)
+    const after = await recognize(checkpoint)
+    if (after.some(row => journalTitle.test(row.text) || /CONTACT\b|お問い合わせ/i.test(row.text)) &&
+        !hasTour(after)) {
+      await snap(`${file}-tip-cleared`)
+      return name
+    }
+  }
+  throw new Error('Safari tip still visible or screen could not be verified')
 }
 async function open(base, path, title, label) {
   console.log(`Opening ${label} (${path})`)
@@ -135,7 +155,12 @@ async function open(base, path, title, label) {
     const rows = await recognize(file)
     return rows.some(row => title.test(row.text)) && rows
   }, `Expected visible Safari content for ${path}`, 7)
-  await closeTip(file, rows)
+  return closeTip(file, rows)
+}
+async function preflight(base, label, evidence) {
+  evidence.tip = await open(base, journal, journalTitle, `${label}-preflight`)
+  await snap(`${label}-preflight-confirmed`)
+  console.log(`Safari tip: ${evidence.tip}`)
 }
 async function gestures(base, label, evidence) {
   await open(base, journal, journalTitle, `${label}-journal`)
@@ -219,6 +244,7 @@ try {
   await sim('bootstatus', '-b')
   console.log(`Booted ${device.name} with ${log.xcode.replaceAll('\n', ', ')}; AXe ${log.axe}`)
   await sim('status_bar', 'override', '--time', '9:41').catch(() => {})
+  await foregroundSimulator()
   await waitFor(() => axe('displays'), 'AXe cannot read Simulator display')
   if (process.env.INCLUDE_LOCAL === 'true') {
     preview = processToFile('python3', ['-X', 'utf8', 'serve.py', '--port', '8770'], 'preview.log')
@@ -226,7 +252,8 @@ try {
   }
   for (const [label, base] of Object.entries(process.env.INCLUDE_LOCAL === 'true' ? { original, local } : { original })) {
     const evidence = log.cases[label] = {}
-    for (const [step, fn] of Object.entries({ gestures, keyboards, landscape })) {
+    const steps = caseFilter === 'preflight' ? { preflight } : { gestures, keyboards, landscape }
+    for (const [step, fn] of Object.entries(steps)) {
       if (caseFilter !== 'all' && step !== caseFilter) continue
       try { console.log(`Start ${label} ${step}`); await fn(base, label, evidence) }
       catch (e) { evidence[`${step}Error`] = e.message; console.error(e.message); process.exitCode = 1 }

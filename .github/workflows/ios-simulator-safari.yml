@@ -15,6 +15,7 @@ on:
           - gestures
           - keyboards
           - landscape
+          - preflight
 permissions:
   contents: read
 jobs:
