@@ -232,7 +232,7 @@ async function foregroundSimulator() {
   await run('open', ['-a', app, '--args', '-CurrentDeviceUDID', device.udid], 35_000)
   await sleep(1800)
 }
-async function closeTip(file, rows) {
+async function closeTip(file, rows, titlePattern) {
   if (!hasTour(rows)) return 'not observed'
   // This point was read from the first-launch Safari tip on iPhone 16 / iOS 26.2.
   // Plain automatic AXe tap translated through hit testing and failed in both prior runs.
@@ -257,8 +257,7 @@ async function closeTip(file, rows) {
     await sleep(800)
     await snap(checkpoint)
     const after = await recognize(checkpoint)
-    if (after.some(row => journalTitle.test(row.text) || /CONTACT\b|お問い合わせ/i.test(row.text)) &&
-        !hasTour(after)) {
+    if (after.some(row => titlePattern.test(row.text)) && !hasTour(after)) {
       await snap(`${file}-tip-cleared`)
       return name
     }
@@ -267,20 +266,34 @@ async function closeTip(file, rows) {
 }
 async function openSafari(url) {
   let last
-  for (const [i, timeout] of [65_000, 110_000, 90_000].entries()) {
+  for (const [i, timeout] of [45_000, 65_000].entries()) {
     try {
       await run('xcrun', ['simctl', 'openurl', device.udid, url], timeout)
       return
     } catch (e) {
       last = e
       console.log(`Simulator URL dispatch attempt ${i+1} did not return`)
-      if (i === 0) {
-        await run('xcrun', ['simctl', 'launch', device.udid, 'com.apple.mobilesafari'], 65_000).catch(() => {})
-      }
+      if (i === 0) await run('xcrun', ['simctl', 'launch', device.udid, 'com.apple.mobilesafari'], 45_000).catch(() => {})
       await sleep(1600)
     }
   }
-  throw last
+  try {
+    const target = new URL(url)
+    if (![new URL(original).origin, loopback, 'http://localhost:8770'].includes(target.origin))
+      throw new Error('Unapproved address')
+    await foregroundSimulator()
+    await axe('key-combo', '--modifiers', '227', '--key', '15') // Command+L in Safari
+    await sleep(700)
+    await snap('address-editor-check')
+    const editor = await recognize('address-editor-check')
+    if (!editor.some(row => /Search or enter (?:a )?(?:website|web) address|^Cancel$/i.test(row.text)))
+      throw new Error('Safari address editor was not confirmed')
+    await axe('type', url)
+    await axe('key', '40') // Return in Safari address field; never used to submit a form.
+    console.log('Dispatched Safari navigation with address field fallback')
+  } catch {
+    throw last
+  }
 }
 async function open(base, path, title, label) {
   console.log(`Opening ${label} (${path})`)
@@ -291,7 +304,7 @@ async function open(base, path, title, label) {
     const rows = await recognize(file)
     return rows.some(row => title.test(row.text)) && rows
   }, `Expected visible Safari content for ${path}`, base === original ? 7 : 15)
-  return closeTip(file, rows)
+  return closeTip(file, rows, title)
 }
 async function preflight(base, label, evidence) {
   evidence.tip = await open(base, journal, journalTitle, `${label}-preflight`)
@@ -390,6 +403,7 @@ async function landscape(base, label, evidence) {
 
 let preview
 let local = loopback
+let originalAvailable = true
 try {
   log.xcode = await run('xcodebuild', ['-version'])
   log.axe = await run('axe', ['--version'])
@@ -402,9 +416,6 @@ try {
   await sim('status_bar', 'override', '--time', '9:41').catch(() => {})
   await waitFor(() => axe('displays'), 'AXe cannot read Simulator display')
   if (includeLocal) {
-    log.cases.original = {}
-    await preflight(original, 'original', log.cases.original)
-    await save()
     preview = await connectLocalPreview()
     log.cases.local = {}
     let verified = false
@@ -424,7 +435,15 @@ try {
     log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
     await save()
   }
-  const sides = includeLocal ? { original, local } : { original }
+  if (includeLocal && caseFilter !== 'preflight') {
+    log.cases.original = {}
+    try { await preflight(original, 'original', log.cases.original) } catch (e) {
+      log.cases.original.preflightError = e.message
+      originalAvailable = false
+      process.exitCode = 1
+    } finally { await save() }
+  }
+  const sides = includeLocal ? (originalAvailable ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
   const steps = caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
