@@ -186,7 +186,10 @@ async function closeTip(file, rows) {
   // Plain automatic AXe tap translated through hit testing and failed in both prior runs.
   const actions = [
     ['raw touch', () => tap(356, 598)],
-    ['short held touch', () => axe('tap', '-x', '356', '-y', '598', '--hold', '0.08')],
+    ['short held touch with Simulator open', async () => {
+      await foregroundSimulator()
+      await axe('tap', '-x', '356', '-y', '598', '--hold', '0.08')
+    }],
     ['Escape', () => axe('key', '41')],
   ]
   await snap(`${file}-tip-before`)
@@ -204,9 +207,26 @@ async function closeTip(file, rows) {
   }
   throw new Error('Safari tip still visible or screen could not be verified')
 }
+async function openSafari(url) {
+  let last
+  for (const [i, timeout] of [65_000, 110_000, 90_000].entries()) {
+    try {
+      await run('xcrun', ['simctl', 'openurl', device.udid, url], timeout)
+      return
+    } catch (e) {
+      last = e
+      console.log(`Simulator URL dispatch attempt ${i+1} did not return`)
+      if (i === 0) {
+        await run('xcrun', ['simctl', 'launch', device.udid, 'com.apple.mobilesafari'], 65_000).catch(() => {})
+      }
+      await sleep(1600)
+    }
+  }
+  throw last
+}
 async function open(base, path, title, label) {
   console.log(`Opening ${label} (${path})`)
-  await sim('openurl', base + path)
+  await openSafari(base + path)
   const file = `${label}-loaded`
   const rows = await waitFor(async () => {
     await snap(file)
@@ -244,7 +264,7 @@ async function keyboards(base, label, evidence) {
     for (const [kind, labelText, name] of fields) {
       try {
         // Use a public text fragment as a scroll hint; still verify the field via the screenshot.
-        await sim('openurl', `${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
+        await openSafari(`${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
         await sleep(1600)
         let match
         const checkpoint = `${label}-search-${kind}`
@@ -283,7 +303,8 @@ async function landscape(base, label, evidence) {
       `tell application "System Events" to tell process "Simulator" to click menu item "Rotate ${direction}" of menu 1 of menu bar item "Device" of menu bar 1`], 18_000)
     let rotated = false
     try {
-      await sleep(3700)
+      await foregroundSimulator()
+      await sleep(2800)
       await rotate('Left')
       rotated = true
       await sleep(2400)
@@ -311,14 +332,16 @@ try {
   await sim('bootstatus', '-b')
   console.log(`Booted ${device.name} with ${log.xcode.replaceAll('\n', ', ')}; AXe ${log.axe}`)
   await sim('status_bar', 'override', '--time', '9:41').catch(() => {})
-  await foregroundSimulator()
   await waitFor(() => axe('displays'), 'AXe cannot read Simulator display')
   if (includeLocal) {
+    log.cases.original = {}
+    await preflight(original, 'original', log.cases.original)
+    await save()
     preview = await connectLocalPreview()
     await save()
   }
   const sides = includeLocal ? { original, local } : { original }
-  for (const label of Object.keys(sides)) log.cases[label] = {}
+  for (const label of Object.keys(sides)) log.cases[label] ??= {}
   const steps = caseFilter === 'preflight' ? { preflight } : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
     if (caseFilter !== 'all' && step !== caseFilter) continue
