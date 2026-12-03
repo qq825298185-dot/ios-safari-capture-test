@@ -12,16 +12,18 @@ const original = 'https://eightdesign.co.jp'
 const local = 'http://127.0.0.1:8770'
 const port = '4723'
 const useLocal = process.env.INCLUDE_LOCAL === 'true'
+const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
 
 function chooseDevice(devices) {
   const runtimes = Object.keys(devices).filter(key =>
-    key.startsWith('com.apple.CoreSimulator.SimRuntime.iOS-')).sort((a, b) =>
+    key.startsWith('com.apple.CoreSimulator.SimRuntime.iOS-') &&
+    (!pinnedRuntime || key === pinnedRuntime)).sort((a, b) =>
     b.localeCompare(a, undefined, { numeric: true }))
   for (const runtime of runtimes) {
     const device = devices[runtime].find(d => d.isAvailable && d.name === 'iPhone 16')
     if (device) return { ...device, runtime }
   }
-  throw new Error('No available iPhone 16 iOS Simulator runtime on this runner')
+  throw new Error(`No available iPhone 16 Simulator for ${pinnedRuntime || 'an installed iOS runtime'}`)
 }
 
 // This mode checks the selection logic without trying to run Apple software on Windows.
@@ -38,11 +40,13 @@ const run = (bin, args, timeout = 180_000) =>
 const xcrun = (...args) => run('xcrun', args)
 const info = JSON.parse(xcrun('simctl', 'list', 'devices', 'available', '--json'))
 const device = chooseDevice(info.devices)
+const platformVersion = device.runtime.split('.iOS-')[1].replaceAll('-', '.')
 const deviceCall = (action, ...args) => xcrun('simctl', action, device.udid, ...args)
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
   runtime: device.runtime, device: device.name, xcode: run('xcodebuild', ['-version']).trim(), cases: {} }
 const saveLog = () => writeFile(join(out, 'result.json'), JSON.stringify(log, null, 2) + '\n')
 await saveLog()
+console.log(`Booting ${device.name} on iOS ${platformVersion} using ${log.xcode.replaceAll('\n', ', ')}`)
 if (device.state !== 'Booted') deviceCall('boot')
 deviceCall('bootstatus', '-b')
 deviceCall('status_bar', 'override', '--time', '9:41')
@@ -66,7 +70,7 @@ async function until(f, message, timeout = 35_000) {
   throw new Error(message, { cause })
 }
 
-const appium = start('appium', ['server', '--address', '127.0.0.1', '--port', port, '--log-level', 'warn'], 'appium.log')
+const appium = start('appium', ['server', '--address', '127.0.0.1', '--port', port, '--log-level', 'info', '--log-no-colors'], 'appium.log')
 let sid
 let preview
 async function api(path, verb = 'GET', body, timeout = 40_000) {
@@ -192,15 +196,20 @@ try {
     await until(async () => (await fetch(local + journal, { signal: AbortSignal.timeout(2500) })).ok, 'Preview not listening')
   }
   await until(() => api('/status', 'GET', undefined, 2500), 'Appium not ready')
+  console.log('Opening XCUITest session')
   const session = await api('/session', 'POST', { capabilities: { alwaysMatch: {
-    platformName: 'iOS', 'appium:automationName': 'XCUITest', 'appium:udid': device.udid,
+    platformName: 'iOS', 'appium:platformVersion': platformVersion,
+    'appium:automationName': 'XCUITest', 'appium:udid': device.udid,
     'appium:bundleId': 'com.apple.mobilesafari', 'appium:noReset': true,
     'appium:includeSafariInWebviews': true, 'appium:forceSimulatorSoftwareKeyboardPresence': true,
     'appium:connectHardwareKeyboard': false, 'appium:newCommandTimeout': 150,
     'appium:webviewConnectTimeout': 15_000,
-  } } }, 220_000)
+    'appium:showXcodeLog': true, 'appium:wdaLaunchTimeout': 150_000,
+    'appium:wdaStartupRetries': 1,
+  } } }, 260_000)
   sid = session.sessionId
   if (!sid) throw new Error('Appium did not report a session ID')
+  console.log('XCUITest ready')
   for (const [label, base] of Object.entries(useLocal ? { original, local } : { original })) {
     const evidence = log.cases[label] = {}
     for (const [step, fn] of Object.entries({ gestures: journalVideo, keyboards: contactVideo })) {
@@ -210,12 +219,17 @@ try {
         await fn(label, base, evidence)
       } catch (err) {
         evidence[`${step}Error`] = `${err.message}${err.cause ? `; ${err.cause.message}` : ''}`
+        console.error(`${label} ${step}: ${evidence[`${step}Error`]}`)
         process.exitCode = 1
       } finally {
         await saveLog()
       }
     }
   }
+} catch (err) {
+  log.setupError = `${err.message}${err.cause ? `; ${err.cause.message}` : ''}`
+  await saveLog()
+  throw err
 } finally {
   if (sid) await wd('', 'DELETE', undefined, 12_000).catch(() => {})
   preview?.kill()

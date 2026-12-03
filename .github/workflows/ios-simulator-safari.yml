@@ -14,6 +14,8 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     env:
+      DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
+      IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
       INCLUDE_LOCAL: ${{ inputs.include_local }}
     steps:
       - uses: actions/checkout@v4
@@ -32,7 +34,10 @@ jobs:
           echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
           "$prefix/node_modules/.bin/appium" driver install xcuitest@13.8.5
       - name: Boot Simulator and capture Safari
-        run: node tools/capture_ios_simulator.mjs
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+          node tools/capture_ios_simulator.mjs
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
