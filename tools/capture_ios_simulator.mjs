@@ -32,11 +32,25 @@ const run = async (bin, args, timeout = 45_000) => {
   try {
     return (await promisify(execFile)(bin, args, { timeout, maxBuffer: 8 * 1024 * 1024 })).stdout.trim()
   } catch (err) {
-    throw new Error(`${bin} ${args[0]}: ${(err.stderr || err.stdout || err.message).trim().slice(-1000)}`)
+    throw new Error(`${bin} ${args[0]}: ${err.killed ? `timed out after ${timeout / 1000}s; ` : ''}${(err.stderr || err.stdout || err.message).trim().slice(-1000)}`)
   }
 }
 await mkdir(out, { recursive: true })
-const device = chooseDevice(JSON.parse(await run('xcrun', ['simctl', 'list', 'devices', 'available', '--json'])).devices)
+let device
+for (let attempt = 1; attempt <= 3; attempt++) {
+  try {
+    console.log(`Read Simulator device list (attempt ${attempt})`)
+    device = chooseDevice(JSON.parse(await run('xcrun', ['simctl', 'list', 'devices', 'available', '--json'], 105_000)).devices)
+    break
+  } catch (err) {
+    console.error(err.message)
+    if (attempt === 3) {
+      await writeFile(join(out, 'result.json'), JSON.stringify({ environment: 'Apple iOS Simulator', setupError: err.message }, null, 2) + '\n')
+      throw err
+    }
+    await sleep(2000)
+  }
+}
 const sim = (command, ...args) => run('xcrun', ['simctl', command, device.udid, ...args], 220_000)
 const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ...args], 25_000)
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
