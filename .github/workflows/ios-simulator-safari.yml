@@ -1,0 +1,42 @@
+name: iOS Simulator Safari capture
+on:
+  workflow_dispatch:
+    inputs:
+      include_local:
+        description: "Also serve the checked-out EIGHT DESIGN preview inside this runner"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  capture:
+    # This job uses GitHub-hosted macOS; the viewer can download artifacts on Windows.
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      INCLUDE_LOCAL: ${{ inputs.include_local }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.15.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned Appium and XCUITest
+        run: |
+          prefix="$RUNNER_TEMP/eight-ios-npm"
+          export APPIUM_HOME="$RUNNER_TEMP/eight-ios-appium"
+          echo "APPIUM_HOME=$APPIUM_HOME" >> "$GITHUB_ENV"
+          npm install --prefix "$prefix" --no-audit --no-fund appium@4.0.2
+          echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
+          "$prefix/node_modules/.bin/appium" driver install xcuitest@13.8.5
+      - name: Boot Simulator and capture Safari
+        run: node tools/capture_ios_simulator.mjs
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: eight-design-ios-simulator
+          path: evidence/ios-simulator/
+          retention-days: 7
+          if-no-files-found: warn
