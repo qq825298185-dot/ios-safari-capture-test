@@ -6,10 +6,11 @@ import { promisify } from 'node:util'
 import { resolve, join } from 'node:path'
 import { createServer } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { createHash } from 'node:crypto'
 
 const out = resolve('evidence/ios-simulator')
 const original = 'https://eightdesign.co.jp'
-const local = 'http://127.0.0.1:8770'
+const loopback = 'http://127.0.0.1:8770'
 const journal = '/eight-journal'
 const contact = '/contact/for-all'
 const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
@@ -34,7 +35,18 @@ async function connectLocalPreview() {
     cookie = response.headers.get('set-cookie')?.split(';', 1)[0]
     if (!/^__Host-eight_audit=[\w-]+$/.test(cookie)) throw new Error()
   } catch { throw new Error('Private Windows preview handoff did not authenticate') }
+  const trace = []
   const server = createServer((req, res) => {
+    const path = req.url?.split('?', 1)[0] || '/'
+    const item = { path, method: req.method, origin: /iPhone|Mobile/.test(req.headers['user-agent'] || '') ? 'Safari' : 'host',
+      startMs: Date.now(), bytes: 0 }
+    if (trace.length < 600) trace.push(item)
+    res.once('finish', () => { item.finishedMs = Date.now() - item.startMs; item.status = res.statusCode })
+    if (req.method === 'GET' && path === '/__local_check') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+      res.end('<!doctype html><meta name="viewport" content="width=device-width"><h1>EIGHT PREVIEW TEST</h1>')
+      return
+    }
     if (!['GET', 'HEAD'].includes(req.method) || !req.url?.startsWith('/') || req.url.startsWith('//') ||
         req.url.startsWith('/__eight_audit/')) {
       res.writeHead(405).end()
@@ -43,12 +55,18 @@ async function connectLocalPreview() {
     const headers = { 'ngrok-skip-browser-warning': '1', cookie }
     for (const h of relayHeaders) if (req.headers[h] !== undefined) headers[h] = req.headers[h]
     const proxy = httpsRequest(remote.origin, { method: req.method, path: req.url, headers }, upstream => {
+      item.upstreamStatus = upstream.statusCode
+      item.upstreamBytes = upstream.headers['content-length'] ?? null
+      item.upstreamType = upstream.headers['content-type'] ?? null
+      item.upstreamMs = Date.now() - item.startMs
       const passthrough = { ...upstream.headers }
       for (const h of ['connection','keep-alive','transfer-encoding','set-cookie','proxy-authenticate']) delete passthrough[h]
       res.writeHead(upstream.statusCode ?? 502, passthrough)
+      res.flushHeaders()
+      upstream.on('data', chunk => { item.bytes += chunk.length })
       upstream.pipe(res)
       upstream.on('error', () => res.destroy())
-      res.on('close', () => upstream.destroy())
+      res.on('close', () => { item.closedMs = Date.now() - item.startMs; if (!res.writableFinished) upstream.destroy() })
     })
     proxy.setTimeout(35_000, () => proxy.destroy())
     proxy.on('error', () => { if (!res.headersSent) res.writeHead(502).end(); else res.destroy() })
@@ -56,13 +74,22 @@ async function connectLocalPreview() {
   })
   await new Promise((resolve, reject) => server.once('error', reject).listen(8770, '127.0.0.1', resolve))
   try {
-    const probe = await fetch(local + journal, { signal: AbortSignal.timeout(20_000) })
+    const probe = await fetch(loopback + journal, { signal: AbortSignal.timeout(35_000) })
     const fingerprint = probe.headers.get('x-snapshot-sha256')
-    await probe.body?.cancel()
-    if (!probe.ok || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error()
-    log.localPreview = { transport: 'authenticated read-only relay', path: journal, snapshotSHA256: fingerprint }
-    console.log('Windows journal preview responded through the authenticated relay')
-    return server
+    const html = await probe.text()
+    if (!probe.ok || !/^[a-f0-9]{64}$/.test(fingerprint) || !/<!doctype html/i.test(html) ||
+        !html.includes('/__snapshot/overlay.js')) throw new Error()
+    const assets = [...html.matchAll(/(?:src|href)="(\/_next\/static\/[^"]+\.(?:js|css))"/g)].map(m => m[1])
+    const paths = ['/__snapshot/overlay.js', assets.find(p => p.endsWith('.css')), assets.find(p => p.endsWith('.js'))].filter(Boolean)
+    const hostAssets = await Promise.all(paths.map(async path => {
+      const response = await fetch(loopback + path, { signal: AbortSignal.timeout(35_000) })
+      const body = await response.arrayBuffer()
+      return { path, status: response.status, bytes: body.byteLength, contentType: response.headers.get('content-type') }
+    }))
+    log.localPreview = { transport: 'authenticated read-only relay', path: journal, snapshotSHA256: fingerprint,
+      documentBytes: Buffer.byteLength(html), documentSHA256: createHash('sha256').update(html).digest('hex'), hostAssets }
+    console.log(`Host received complete Windows document (${Buffer.byteLength(html)} bytes) and sampled ${paths.length} assets`)
+    return { server, trace }
   } catch {
     server.close()
     throw new Error('Private relay did not return the expected local journal fingerprint')
@@ -190,12 +217,15 @@ async function closeTip(file, rows) {
   const title = rows.find(row => /View Bookmarks/i.test(row.text))
   const y = title ? Math.round(title.y * portraitHeight) : portraitHeight - 254
   const actions = [
+    ['Escape', async () => {
+      await foregroundSimulator()
+      await axe('key', '41')
+    }],
     ['raw touch', () => tap(x, y)],
     ['short held touch with Simulator open', async () => {
       await foregroundSimulator()
       await axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')
     }],
-    ['Escape', () => axe('key', '41')],
   ]
   await snap(`${file}-tip-before`)
   for (const [i, [name, action]] of actions.entries()) {
@@ -249,9 +279,15 @@ async function gestures(base, label, evidence) {
   await open(base, journal, journalTitle, `${label}-journal`)
   await video(`${label}-safari-gestures`, async () => {
     await snap(`${label}-portrait-before`)
-    await swipeSequence(624, 250)
+    for (const [i, [from, to]] of [[624, 250], [638, 265], [620, 245]].entries()) {
+      try { await swipe(from, to) } catch (e) { console.log(`Upward swipe ${i + 1}: ${e.message}`) }
+      await sleep(300)
+    }
     await snap(`${label}-portrait-after-down`)
-    await swipeSequence(250, 624)
+    for (const [i, [from, to]] of [[250, 626], [266, 628], [252, 620]].entries()) {
+      try { await swipe(from, to) } catch (e) { console.log(`Downward swipe ${i + 1}: ${e.message}`) }
+      await sleep(300)
+    }
     await snap(`${label}-portrait-after-up`)
     await sleep(1000)
   })
@@ -284,7 +320,10 @@ async function keyboards(base, label, evidence) {
         if (!match) throw new Error(`Field ${kind} placeholder not visible in Safari screenshots`)
         console.log(`${kind}: visible placeholder ${match.text}`)
         // Only tap the matching, previously verified placeholder. Never type, press Return or submit.
-        await tap(...portraitPoint(match))
+        const [x, y] = portraitPoint(match)
+        try { await tap(Math.min(portraitWidth - 57, x + 33), y) } catch {
+          await axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')
+        }
         await sleep(950)
         await snap(`${label}-keyboard-${kind}`)
         evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${label}-keyboard-${kind}.png` }
@@ -327,6 +366,7 @@ async function landscape(base, label, evidence) {
 }
 
 let preview
+let local = loopback
 try {
   log.xcode = await run('xcodebuild', ['-version'])
   log.axe = await run('axe', ['--version'])
@@ -343,11 +383,27 @@ try {
     await preflight(original, 'original', log.cases.original)
     await save()
     preview = await connectLocalPreview()
+    log.cases.local = {}
+    let verified = false
+    for (const [index, base] of [loopback, 'http://localhost:8770'].entries()) {
+      try {
+        await open(base, '/__local_check', /EIGHT\s+PREVIEW\s+TEST/i, `local-connectivity-${index + 1}`)
+        await open(base, journal, journalTitle, `local-render-${index + 1}`)
+        local = base
+        verified = true
+        break
+      } catch (e) {
+        console.log(`Local Safari preflight ${index + 1}: ${e.message}`)
+        log.cases.local[`preflight${index + 1}Error`] = e.message
+      } finally { await writeFile(join(out, 'local-network.json'), JSON.stringify(preview.trace, null, 2) + '\n') }
+    }
+    if (!verified) throw new Error('Local Safari did not display the connection test and the journal title; paired recording stopped here')
+    log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
     await save()
   }
   const sides = includeLocal ? { original, local } : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'preflight' ? { preflight } : { landscape, gestures, keyboards }
+  const steps = caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
     if (caseFilter !== 'all' && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
@@ -362,6 +418,9 @@ try {
   await save()
   throw e
 } finally {
-  preview?.close()
-  preview?.closeAllConnections()
+  if (preview) {
+    preview.server.close()
+    preview.server.closeAllConnections()
+    await writeFile(join(out, 'local-network.json'), JSON.stringify(preview.trace, null, 2) + '\n')
+  }
 }
