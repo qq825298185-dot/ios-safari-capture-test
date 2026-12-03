@@ -121,6 +121,28 @@ async function touch(x, startY, endY, ms = 260) {
       { type: 'pointerUp', button: 0 },
     ] }] })
 }
+async function dismissSafariTour(rect) {
+  const tree = await wd('/source')
+  if (!String(tree).includes('View Bookmarks, Share Menu, and Open Tabs')) return
+  const close = await send('/element', {
+    using: '-ios predicate string',
+    value: '(type == "XCUIElementTypeButton") AND (name == "Close" OR name == "Dismiss") AND visible == 1',
+  }).catch(() => null)
+  if (close) {
+    await send(`/element/${close[elementKey]}/click`, {})
+  } else {
+    // XCUITest does not always expose the button for this Safari tip.
+    // These normalized coordinates match the tip close button on the pinned
+    // iPhone 16 in portrait, after confirming that its text is present.
+    const x = Math.round(rect.width * .905)
+    const y = Math.round(rect.height * .702)
+    await touch(x, y, y, 40)
+  }
+  await sleep(500)
+  if (String(await wd('/source')).includes('View Bookmarks, Share Menu, and Open Tabs')) {
+    throw new Error('Safari first-launch tip still obscures the page')
+  }
+}
 async function video(name, perform) {
   const file = join(out, `${name}.mp4`)
   const recorder = start('xcrun', ['simctl', 'io', device.udid, 'recordVideo', '--codec=h264', file], `${name}.log`)
@@ -142,6 +164,7 @@ async function journalVideo(label, base, evidence) {
   await context('NATIVE_APP')
   const rect = await wd('/window/rect')
   if (rect.width >= rect.height) throw new Error('Expected portrait before swipes')
+  await dismissSafariTour(rect)
   const x = Math.round(rect.width * 0.48)
   const hi = Math.round(rect.height * 0.28)
   const lo = Math.round(rect.height * 0.73)
@@ -208,6 +231,7 @@ try {
   const session = await api('/session', 'POST', { capabilities: { alwaysMatch: {
     platformName: 'iOS', 'appium:platformVersion': platformVersion,
     'appium:automationName': 'XCUITest', 'appium:udid': device.udid,
+    'appium:isHeadless': true, 'appium:simulatorStartupTimeout': 240_000,
     'appium:bundleId': 'com.apple.mobilesafari', 'appium:noReset': true,
     'appium:includeSafariInWebviews': true, 'appium:forceSimulatorSoftwareKeyboardPresence': true,
     'appium:connectHardwareKeyboard': false, 'appium:newCommandTimeout': 150,
