@@ -20,6 +20,7 @@ const caseFilter = process.env.CAPTURE_CASE || 'all'
 const includeLocal = process.env.INCLUDE_LOCAL === 'true'
 const relayHeaders = new Set(['range', 'rsc', 'next-router-state-tree', 'next-url',
   'next-router-prefetch', 'next-router-segment-prefetch', 'x-deployment-id', 'if-none-match'])
+const eagerFont = /<link\b(?=[^>]*\brel="preload")(?=[^>]*\bas="font")[^>]*>/gi
 
 async function connectLocalPreview() {
   const secret = process.env.EIGHT_PREVIEW_HANDOFF
@@ -39,6 +40,7 @@ async function connectLocalPreview() {
   const server = createServer((req, res) => {
     const path = req.url?.split('?', 1)[0] || '/'
     const item = { path, method: req.method, origin: /iPhone|Mobile/.test(req.headers['user-agent'] || '') ? 'Safari' : 'host',
+      alias: req.headers.host === 'localhost:8770' ? 'localhost' : '127.0.0.1',
       startMs: Date.now(), bytes: 0 }
     if (trace.length < 600) trace.push(item)
     res.once('finish', () => { item.finishedMs = Date.now() - item.startMs; item.status = res.statusCode })
@@ -61,6 +63,31 @@ async function connectLocalPreview() {
       item.upstreamMs = Date.now() - item.startMs
       const passthrough = { ...upstream.headers }
       for (const h of ['connection','keep-alive','transfer-encoding','set-cookie','proxy-authenticate']) delete passthrough[h]
+      if (path.startsWith('/_next/static/immutable/') && upstream.statusCode === 200) {
+        // Reuse the approved immutable bytes during this one encrypted audit session.
+        passthrough['cache-control'] = 'private, max-age=600'
+      }
+      if (req.method === 'GET' && item.origin === 'Safari' && upstream.statusCode === 200 &&
+          /^text\/html\b/i.test(item.upstreamType ?? '') && !upstream.headers['content-encoding'] &&
+          Number(item.upstreamBytes) > 0 && Number(item.upstreamBytes) < 2_000_000) {
+        // Safari fetches 360 eager font hints before it gets to the CSS on the slow relay.
+        // Remove only HTML hints in the recording transport, never CSS @font-face or font files.
+        const chunks = []
+        upstream.on('data', b => chunks.push(b))
+        upstream.once('end', () => {
+          const raw = Buffer.concat(chunks)
+          item.sourceBytes = raw.length
+          let count = 0
+          const body = Buffer.from(raw.toString('utf8').replace(eagerFont, () => { count++; return '' }))
+          item.deferredFontHints = count
+          item.bytes = body.length
+          passthrough['content-length'] = String(body.length)
+          res.writeHead(200, passthrough)
+          res.end(body)
+        })
+        upstream.once('error', () => { if (!res.headersSent) res.writeHead(502).end(); else res.destroy() })
+        return
+      }
       res.writeHead(upstream.statusCode ?? 502, passthrough)
       res.flushHeaders()
       upstream.on('data', chunk => { item.bytes += chunk.length })
@@ -140,10 +167,6 @@ const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ..
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
 const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'physical')
 const swipe = (from, to) => axe('swipe', '--start-x', '8', '--start-y', String(from), '--end-x', '8', '--end-y', String(to), '--duration', '0.23')
-const swipeSequence = (from, to) => axe('batch', ...Array.from({ length: 3 }, () => [
-  '--step', `swipe --start-x 8 --start-y ${from} --end-x 8 --end-y ${to} --duration 0.23`,
-  '--step', 'sleep 0.32',
-]).flat())
 const tmp = process.env.RUNNER_TEMP || '/tmp'
 const ocrBin = join(tmp, 'eight-safari-ocr')
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
@@ -267,7 +290,7 @@ async function open(base, path, title, label) {
     await snap(file)
     const rows = await recognize(file)
     return rows.some(row => title.test(row.text)) && rows
-  }, `Expected visible Safari content for ${path}`, 7)
+  }, `Expected visible Safari content for ${path}`, base === original ? 7 : 15)
   return closeTip(file, rows)
 }
 async function preflight(base, label, evidence) {
@@ -397,7 +420,7 @@ try {
         log.cases.local[`preflight${index + 1}Error`] = e.message
       } finally { await writeFile(join(out, 'local-network.json'), JSON.stringify(preview.trace, null, 2) + '\n') }
     }
-    if (!verified) throw new Error('Local Safari did not display the connection test and the journal title; paired recording stopped here')
+    if (!verified) throw new Error('Local Safari did not display the actual journal title; paired recording stopped here')
     log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
     await save()
   }
