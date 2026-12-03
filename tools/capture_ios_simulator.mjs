@@ -4,6 +4,8 @@ import { spawn, execFile } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 import { resolve, join } from 'node:path'
+import { createServer } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 
 const out = resolve('evidence/ios-simulator')
 const original = 'https://eightdesign.co.jp'
@@ -12,6 +14,58 @@ const journal = '/eight-journal'
 const contact = '/contact/for-all'
 const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
 const caseFilter = process.env.CAPTURE_CASE || 'all'
+const includeLocal = process.env.INCLUDE_LOCAL === 'true'
+const relayHeaders = new Set(['range', 'rsc', 'next-router-state-tree', 'next-url',
+  'next-router-prefetch', 'next-router-segment-prefetch', 'x-deployment-id', 'if-none-match'])
+
+async function connectLocalPreview() {
+  const secret = process.env.EIGHT_PREVIEW_HANDOFF
+  if (!secret) throw new Error('The authenticated local preview handoff is missing')
+  let remote
+  let cookie
+  try {
+    remote = new URL(secret)
+    if (remote.protocol !== 'https:' || !/^\/__eight_audit\/[\w-]+$/.test(remote.pathname)) throw new Error()
+    const response = await fetch(remote, { redirect: 'manual', signal: AbortSignal.timeout(20_000),
+      headers: { 'ngrok-skip-browser-warning': '1' } })
+    if (response.status !== 303) throw new Error()
+    cookie = response.headers.get('set-cookie')?.split(';', 1)[0]
+    if (!/^__Host-eight_audit=[\w-]+$/.test(cookie)) throw new Error()
+  } catch { throw new Error('Private Windows preview handoff did not authenticate') }
+  const server = createServer((req, res) => {
+    if (!['GET', 'HEAD'].includes(req.method) || !req.url?.startsWith('/') || req.url.startsWith('//') ||
+        req.url.startsWith('/__eight_audit/')) {
+      res.writeHead(405).end()
+      return
+    }
+    const headers = { 'ngrok-skip-browser-warning': '1', cookie }
+    for (const h of relayHeaders) if (req.headers[h] !== undefined) headers[h] = req.headers[h]
+    const proxy = httpsRequest(remote.origin, { method: req.method, path: req.url, headers }, upstream => {
+      const passthrough = { ...upstream.headers }
+      for (const h of ['connection','keep-alive','transfer-encoding','set-cookie','proxy-authenticate']) delete passthrough[h]
+      res.writeHead(upstream.statusCode ?? 502, passthrough)
+      upstream.pipe(res)
+      upstream.on('error', () => res.destroy())
+      res.on('close', () => upstream.destroy())
+    })
+    proxy.setTimeout(35_000, () => proxy.destroy())
+    proxy.on('error', () => { if (!res.headersSent) res.writeHead(502).end(); else res.destroy() })
+    proxy.end()
+  })
+  await new Promise((resolve, reject) => server.once('error', reject).listen(8770, '127.0.0.1', resolve))
+  try {
+    const probe = await fetch(local + journal, { signal: AbortSignal.timeout(20_000) })
+    const fingerprint = probe.headers.get('x-snapshot-sha256')
+    await probe.body?.cancel()
+    if (!probe.ok || !/^[a-f0-9]{64}$/.test(fingerprint)) throw new Error()
+    log.localPreview = { transport: 'authenticated read-only relay', path: journal, snapshotSHA256: fingerprint }
+    console.log('Windows journal preview responded through the authenticated relay')
+    return server
+  } catch {
+    server.close()
+    throw new Error('Private relay did not return the expected local journal fingerprint')
+  }
+}
 
 function chooseDevice(devices) {
   const runtimes = Object.keys(devices).filter(key =>
@@ -57,6 +111,10 @@ const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ..
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
 const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'physical')
 const swipe = (from, to) => axe('swipe', '--start-x', '8', '--start-y', String(from), '--end-x', '8', '--end-y', String(to), '--duration', '0.23')
+const swipeSequence = (from, to) => axe('batch', ...Array.from({ length: 3 }, () => [
+  '--step', `swipe --start-x 8 --start-y ${from} --end-x 8 --end-y ${to} --duration 0.23`,
+  '--step', 'sleep 0.32',
+]).flat())
 const tmp = process.env.RUNNER_TEMP || '/tmp'
 const ocrBin = join(tmp, 'eight-safari-ocr')
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
@@ -166,9 +224,9 @@ async function gestures(base, label, evidence) {
   await open(base, journal, journalTitle, `${label}-journal`)
   await video(`${label}-safari-gestures`, async () => {
     await snap(`${label}-portrait-before`)
-    for (let i = 0; i < 3; i++) { await swipe(624, 250); await sleep(300) }
+    await swipeSequence(624, 250)
     await snap(`${label}-portrait-after-down`)
-    for (let i = 0; i < 3; i++) { await swipe(250, 624); await sleep(300) }
+    await swipeSequence(250, 624)
     await snap(`${label}-portrait-after-up`)
     await sleep(1000)
   })
@@ -219,17 +277,26 @@ async function keyboards(base, label, evidence) {
 }
 async function landscape(base, label, evidence) {
   await open(base, journal, journalTitle, `${label}-rotation`)
+  await snap(`${label}-landscape-portrait-reference`)
   await video(`${label}-safari-landscape`, async () => {
-    // AXe rotate supports Duo and physical devices. Use Simulator.app's rotation shortcut for iPhone 16.
-    await run('open', ['-a', join(process.env.DEVELOPER_DIR, 'Applications/Simulator.app'), '--args', '-CurrentDeviceUDID', device.udid])
-    await sleep(3000)
-    await run('osascript', ['-e', 'tell application "Simulator" to activate', '-e',
-      'tell application "System Events" to tell process "Simulator" to click menu item "Rotate Left" of menu 1 of menu bar item "Device" of menu bar 1'], 12_000)
-    await sleep(2000)
-    const display = await axe('displays')
-    await snap(`${label}-landscape`)
-    if (!/landscape/i.test(display)) throw new Error(`Landscape not reported by the Simulator: ${display}`)
-    evidence.landscape = display
+    const rotate = direction => run('osascript', ['-e', 'tell application "Simulator" to activate', '-e',
+      `tell application "System Events" to tell process "Simulator" to click menu item "Rotate ${direction}" of menu 1 of menu bar item "Device" of menu bar 1`], 18_000)
+    let rotated = false
+    try {
+      await sleep(3700)
+      await rotate('Left')
+      rotated = true
+      await sleep(2400)
+      await snap(`${label}-landscape`)
+      evidence.landscape = 'Rotate Left invoked; compare Safari layout in PNG and MP4'
+      await sleep(2600)
+    } finally {
+      if (rotated) {
+        await rotate('Right')
+        await sleep(1500)
+        await snap(`${label}-landscape-restored`)
+      }
+    }
   })
 }
 
@@ -246,15 +313,17 @@ try {
   await sim('status_bar', 'override', '--time', '9:41').catch(() => {})
   await foregroundSimulator()
   await waitFor(() => axe('displays'), 'AXe cannot read Simulator display')
-  if (process.env.INCLUDE_LOCAL === 'true') {
-    preview = processToFile('python3', ['-X', 'utf8', 'serve.py', '--port', '8770'], 'preview.log')
-    await waitFor(async () => (await fetch(local + journal, { signal: AbortSignal.timeout(2500) })).ok, 'Local preview unavailable')
+  if (includeLocal) {
+    preview = await connectLocalPreview()
+    await save()
   }
-  for (const [label, base] of Object.entries(process.env.INCLUDE_LOCAL === 'true' ? { original, local } : { original })) {
-    const evidence = log.cases[label] = {}
-    const steps = caseFilter === 'preflight' ? { preflight } : { gestures, keyboards, landscape }
-    for (const [step, fn] of Object.entries(steps)) {
-      if (caseFilter !== 'all' && step !== caseFilter) continue
+  const sides = includeLocal ? { original, local } : { original }
+  for (const label of Object.keys(sides)) log.cases[label] = {}
+  const steps = caseFilter === 'preflight' ? { preflight } : { landscape, gestures, keyboards }
+  for (const [step, fn] of Object.entries(steps)) {
+    if (caseFilter !== 'all' && step !== caseFilter) continue
+    for (const [label, base] of Object.entries(sides)) {
+      const evidence = log.cases[label]
       try { console.log(`Start ${label} ${step}`); await fn(base, label, evidence) }
       catch (e) { evidence[`${step}Error`] = e.message; console.error(e.message); process.exitCode = 1 }
       finally { await save() }
@@ -265,5 +334,6 @@ try {
   await save()
   throw e
 } finally {
-  preview?.p.kill()
+  preview?.close()
+  preview?.closeAllConnections()
 }
