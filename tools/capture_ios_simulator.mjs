@@ -42,6 +42,8 @@ const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ..
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
 const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y))
 const swipe = (from, to) => axe('swipe', '--start-x', '190', '--start-y', String(from), '--end-x', '190', '--end-y', String(to))
+const tmp = process.env.RUNNER_TEMP || '/tmp'
+const ocrBin = join(tmp, 'eight-safari-ocr')
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
   runtime: device.runtime, device: device.name, cases: {} }
 const save = () => writeFile(join(out, 'result.json'), JSON.stringify(log, null, 2) + '\n')
@@ -73,34 +75,54 @@ async function video(name, actions) {
   if (error) throw error
   if ((await stat(path)).size < 4096) throw new Error(`Video too small: ${name}`)
 }
-const tree = () => axe('describe-ui', '--minimal-keys')
-const parse = string => JSON.parse(string.slice(string.indexOf('{')))
-async function captureWeb() {
-  const raw = await axe('describe-ui', '--agent', '--web', '--view', 'reading')
-  const data = parse(raw).data
-  const capture = data?.capture ?? data
-  const snapshot = capture?.snapshotID ?? data?.snapshotID
-  if (!snapshot) throw new Error(`No AXe snapshot: ${raw.slice(0, 440)}`)
-  const rows = [...JSON.stringify(capture).matchAll(/\b(w\d+)\|[^"|]*\|text-field\|([^"|]*)\|([^"|]*)/g)]
-  return { snapshot, rows, raw }
+async function prepareOcr() {
+  const source = join(tmp, 'eight-safari-ocr.swift')
+  await writeFile(source, `
+import Foundation
+import Vision
+let url = URL(fileURLWithPath: CommandLine.arguments[1])
+let request = VNRecognizeTextRequest()
+request.recognitionLevel = .accurate
+request.recognitionLanguages = ["ja-JP", "en-US"]
+try VNImageRequestHandler(url: url, options: [:]).perform([request])
+let rows: [[String: Any]] = (request.results ?? []).compactMap { obs in
+  guard let text = obs.topCandidates(1).first?.string else { return nil }
+  let b = obs.boundingBox
+  return ["text": text, "x": Double(b.midX), "y": Double(1 - b.midY)]
 }
-async function closeTip() {
-  const before = await tree()
-  if (!/View Bookmarks|Share Menu, and Open Tabs/i.test(before)) return
+FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows))
+`)
+  await run('xcrun', ['swiftc', '-O', source, '-o', ocrBin], 100_000)
+}
+async function recognize(file) {
+  return JSON.parse(await run(ocrBin, [join(out, `${file}.png`)], 15_000))
+}
+const portraitPoint = row => [Math.round(row.x * 393), Math.round(row.y * 852)]
+const journalTitle = /EIGHT\s*JOURNAL|^JOURNAL$|お知らせ\s*一覧/i
+const tourText = /View Bookmarks|Share Menu|Open Tabs|You can now view these items/i
+async function closeTip(file, rows) {
+  if (!rows.some(row => tourText.test(row.text))) return rows
   // This point was read from the first-launch Safari tip on this exact iPhone 16 / iOS 26.2 portrait screen.
   await tap(356, 598)
   await sleep(600)
-  if (/View Bookmarks|Share Menu, and Open Tabs/i.test(await tree())) throw new Error('Safari tip still present')
+  await snap(file)
+  const after = await recognize(file)
+  if (after.some(row => tourText.test(row.text))) throw new Error('Safari tip still present')
+  return after
 }
 async function open(base, path, title, label) {
+  console.log(`Opening ${label} (${path})`)
   await sim('openurl', base + path)
-  await sleep(5500)
-  await snap(`${label}-loaded`)
-  await closeTip()
-  await waitFor(async () => title.test(await tree()), `Expected Safari content for ${path}`, 6)
+  const file = `${label}-loaded`
+  const rows = await waitFor(async () => {
+    await snap(file)
+    const rows = await recognize(file)
+    return rows.some(row => title.test(row.text)) && rows
+  }, `Expected visible Safari content for ${path}`, 7)
+  await closeTip(file, rows)
 }
 async function gestures(base, label, evidence) {
-  await open(base, journal, /EIGHT\s*JOURNAL|お知らせ一覧/i, `${label}-journal`)
+  await open(base, journal, journalTitle, `${label}-journal`)
   await video(`${label}-safari-gestures`, async () => {
     await snap(`${label}-portrait-before`)
     for (let i = 0; i < 3; i++) { await swipe(624, 250); await sleep(300) }
@@ -112,43 +134,47 @@ async function gestures(base, label, evidence) {
   evidence.gestures = 'three upward and three downward touches sent; compare native Safari toolbar in video'
 }
 const fields = [
-  ['text', /お名前|山田\s*太郎/],
-  ['email', /メールアドレス|example@8design\.com/i],
-  ['tel', /電話番号|090-1234-5678/],
+  ['text', /山田\s*太郎/],
+  ['email', /example\s*@\s*[8B]design\.com/i],
+  ['tel', /090\s*[-−ー]\s*1234\s*[-−ー]\s*5678/],
 ]
 async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
+  await open(base, contact, /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
     for (const [kind, name] of fields) {
       try {
-        // Reload by relaunching Safari so each field starts without a focused keyboard.
-        await sim('terminate', 'com.apple.mobilesafari').catch(() => {})
-        await open(base, contact, /CONTACT|お問い合わせ/i, `${label}-contact-${kind}`)
         let match
-        for (let page = 0; page < 18; page++) {
-          const s = await captureWeb()
-          const row = s.rows.find(r => name.test(`${r[2]} ${r[3]}`))
-          if (row) { match = { s, row }; break }
-          await swipe(630, 326)
+        const checkpoint = `${label}-search-${kind}`
+        for (let page = 0; page < 13; page++) {
+          await snap(checkpoint)
+          const rows = await recognize(checkpoint)
+          match = rows.find(row => row.y > .16 && row.y < .84 && name.test(row.text))
+          if (match) break
+          await swipe(650, 315)
           await sleep(220)
         }
-        if (!match) throw new Error(`Field ${kind} not present in visible Safari accessibility rows`)
-        // Only tap a matched text field. Never type, press Return or submit the form.
-        await axe('tap', '--agent', '--snapshot-id', match.s.snapshot, '--ref', match.row[1])
+        if (!match) throw new Error(`Field ${kind} placeholder not visible in Safari screenshots`)
+        console.log(`${kind}: visible placeholder ${match.text}`)
+        // Only tap the matching, previously verified placeholder. Never type, press Return or submit.
+        await tap(...portraitPoint(match))
         await sleep(950)
-        const keyboard = await tree()
         await snap(`${label}-keyboard-${kind}`)
-        await writeFile(join(out, `${label}-keyboard-${kind}.json`), keyboard + '\n')
-        evidence.keyboards[kind] = { observedField: match.row[2] || match.row[3], screen: `${label}-keyboard-${kind}.png` }
+        evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${label}-keyboard-${kind}.png` }
+        await sleep(900)
+        // A drag starting above the keyboard can dismiss it with Safari's interactive dismissal.
+        await swipe(375, 710)
+        await sleep(400)
       } catch (err) {
         evidence.keyboards[kind] = { error: err.message }
+        console.error(err.message)
         process.exitCode = 1
       } finally { await save() }
     }
   })
 }
 async function landscape(base, label, evidence) {
-  await open(base, journal, /EIGHT\s*JOURNAL|お知らせ一覧/i, `${label}-rotation`)
+  await open(base, journal, journalTitle, `${label}-rotation`)
   await video(`${label}-safari-landscape`, async () => {
     // AXe rotate supports Duo and physical devices. Use Simulator.app's rotation shortcut for iPhone 16.
     await run('open', ['-a', join(process.env.DEVELOPER_DIR, 'Applications/Simulator.app'), '--args', '-CurrentDeviceUDID', device.udid])
@@ -168,6 +194,7 @@ try {
   log.xcode = await run('xcodebuild', ['-version'])
   log.axe = await run('axe', ['--version'])
   await save()
+  await prepareOcr()
   await run('defaults', ['write', 'com.apple.iphonesimulator', 'ConnectHardwareKeyboard', '-bool', 'NO'])
   if (device.state !== 'Booted') await sim('boot')
   await sim('bootstatus', '-b')

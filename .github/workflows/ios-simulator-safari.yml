@@ -11,7 +11,7 @@ permissions:
 jobs:
   capture:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 24
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
@@ -34,6 +34,7 @@ jobs:
           "$RUNNER_TEMP/eight-axe/axe" --version
           echo "$RUNNER_TEMP/eight-axe" >> "$GITHUB_PATH"
       - name: Boot Simulator and capture Safari
+        timeout-minutes: 20
         run: node tools/capture_ios_simulator.mjs
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
