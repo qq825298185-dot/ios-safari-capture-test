@@ -6,6 +6,15 @@ on:
         description: "Also serve the checked-out EIGHT DESIGN preview inside this runner"
         type: boolean
         default: false
+      capture_case:
+        description: "Record all cases or retry one case"
+        type: choice
+        default: all
+        options:
+          - all
+          - gestures
+          - keyboards
+          - landscape
 permissions:
   contents: read
 jobs:
@@ -16,6 +25,7 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
       INCLUDE_LOCAL: ${{ inputs.include_local }}
+      CAPTURE_CASE: ${{ inputs.capture_case }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

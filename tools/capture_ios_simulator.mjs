@@ -11,6 +11,7 @@ const local = 'http://127.0.0.1:8770'
 const journal = '/eight-journal'
 const contact = '/contact/for-all'
 const pinnedRuntime = process.env.IOS_SIMULATOR_RUNTIME
+const caseFilter = process.env.CAPTURE_CASE || 'all'
 
 function chooseDevice(devices) {
   const runtimes = Object.keys(devices).filter(key =>
@@ -55,7 +56,7 @@ const sim = (command, ...args) => run('xcrun', ['simctl', command, device.udid, 
 const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ...args], 25_000)
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
 const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y))
-const swipe = (from, to) => axe('swipe', '--start-x', '190', '--start-y', String(from), '--end-x', '190', '--end-y', String(to))
+const swipe = (from, to) => axe('swipe', '--start-x', '8', '--start-y', String(from), '--end-x', '8', '--end-y', String(to), '--duration', '0.23')
 const tmp = process.env.RUNNER_TEMP || '/tmp'
 const ocrBin = join(tmp, 'eight-safari-ocr')
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
@@ -98,6 +99,7 @@ let url = URL(fileURLWithPath: CommandLine.arguments[1])
 let request = VNRecognizeTextRequest()
 request.recognitionLevel = .accurate
 request.recognitionLanguages = ["ja-JP", "en-US"]
+request.usesCPUOnly = true
 try VNImageRequestHandler(url: url, options: [:]).perform([request])
 let rows: [[String: Any]] = (request.results ?? []).compactMap { obs in
   guard let text = obs.topCandidates(1).first?.string else { return nil }
@@ -109,7 +111,7 @@ FileHandle.standardOutput.write(try JSONSerialization.data(withJSONObject: rows)
   await run('xcrun', ['swiftc', '-O', source, '-o', ocrBin], 100_000)
 }
 async function recognize(file) {
-  return JSON.parse(await run(ocrBin, [join(out, `${file}.png`)], 15_000))
+  return JSON.parse(await run(ocrBin, [join(out, `${file}.png`)], 45_000))
 }
 const portraitPoint = row => [Math.round(row.x * 393), Math.round(row.y * 852)]
 const journalTitle = /EIGHT\s*JOURNAL|^JOURNAL$|お知らせ\s*一覧/i
@@ -148,19 +150,22 @@ async function gestures(base, label, evidence) {
   evidence.gestures = 'three upward and three downward touches sent; compare native Safari toolbar in video'
 }
 const fields = [
-  ['text', /山田\s*太郎/],
-  ['email', /example\s*@\s*[8B]design\.com/i],
-  ['tel', /090\s*[-−ー]\s*1234\s*[-−ー]\s*5678/],
+  ['text', 'お名前', /山田\s*太郎/],
+  ['email', 'メールアドレス', /example\s*@\s*[8B]design\.com/i],
+  ['tel', '電話番号', /090\s*[-−ー]\s*1234\s*[-−ー]\s*5678/],
 ]
 async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
   await open(base, contact, /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
-    for (const [kind, name] of fields) {
+    for (const [kind, labelText, name] of fields) {
       try {
+        // Use a public text fragment as a scroll hint; still verify the field via the screenshot.
+        await sim('openurl', `${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
+        await sleep(1600)
         let match
         const checkpoint = `${label}-search-${kind}`
-        for (let page = 0; page < 13; page++) {
+        for (let page = 0; page < 6; page++) {
           await snap(checkpoint)
           const rows = await recognize(checkpoint)
           match = rows.find(row => row.y > .16 && row.y < .84 && name.test(row.text))
@@ -222,6 +227,7 @@ try {
   for (const [label, base] of Object.entries(process.env.INCLUDE_LOCAL === 'true' ? { original, local } : { original })) {
     const evidence = log.cases[label] = {}
     for (const [step, fn] of Object.entries({ gestures, keyboards, landscape })) {
+      if (caseFilter !== 'all' && step !== caseFilter) continue
       try { console.log(`Start ${label} ${step}`); await fn(base, label, evidence) }
       catch (e) { evidence[`${step}Error`] = e.message; console.error(e.message); process.exitCode = 1 }
       finally { await save() }
