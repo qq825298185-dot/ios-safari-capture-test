@@ -10,57 +10,31 @@ permissions:
   contents: read
 jobs:
   capture:
-    # This job uses GitHub-hosted macOS; the viewer can download artifacts on Windows.
     runs-on: macos-15
     timeout-minutes: 20
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.2.app/Contents/Developer
       IOS_SIMULATOR_RUNTIME: com.apple.CoreSimulator.SimRuntime.iOS-26-2
       INCLUDE_LOCAL: ${{ inputs.include_local }}
-      APPIUM_SERVER_PORT: '4723'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '24.15.0'
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Install pinned Appium and XCUITest
+      - name: Install pinned AXe simulator CLI
+        shell: bash
         run: |
-          prefix="$RUNNER_TEMP/eight-ios-npm"
-          export APPIUM_HOME="$RUNNER_TEMP/eight-ios-appium"
-          echo "APPIUM_HOME=$APPIUM_HOME" >> "$GITHUB_ENV"
-          npm install --prefix "$prefix" --no-audit --no-fund appium@4.0.2
-          echo "$prefix/node_modules/.bin" >> "$GITHUB_PATH"
-          "$prefix/node_modules/.bin/appium" driver install xcuitest@13.8.5
+          mkdir -p "$RUNNER_TEMP/eight-axe"
+          archive="$RUNNER_TEMP/axe-2.2.0.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 --max-time 90 \
+            https://github.com/cameroncooke/AXe/releases/download/v2.2.0/AXe-macOS-v2.2.0-universal.tar.gz \
+            --output "$archive"
+          echo "456772eeec29cc3a4bcdf7f8fa46dfea39aa5e21350feea027e7e7c2f1c76922  $archive" | shasum -a 256 --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP/eight-axe"
+          "$RUNNER_TEMP/eight-axe/axe" --version
+          echo "$RUNNER_TEMP/eight-axe" >> "$GITHUB_PATH"
       - name: Boot Simulator and capture Safari
-        run: |
-          xcodebuild -version
-          xcrun --sdk iphonesimulator --show-sdk-version
-          mkdir -p evidence/ios-simulator
-          appium_log=evidence/ios-simulator/appium.log
-          node "$RUNNER_TEMP/eight-ios-npm/node_modules/appium/index.js" server \
-            --address 127.0.0.1 --port "$APPIUM_SERVER_PORT" >"$appium_log" 2>&1 &
-          appium_pid=$!
-          trap 'kill "$appium_pid" 2>/dev/null || true; wait "$appium_pid" 2>/dev/null || true' EXIT
-          ready=false
-          for attempt in {1..90}; do
-            if ! kill -0 "$appium_pid" 2>/dev/null; then break; fi
-            if curl --fail --silent --max-time 2 \
-              "http://127.0.0.1:$APPIUM_SERVER_PORT/status" >evidence/ios-simulator/appium-status.json; then
-              ready=true
-              break
-            fi
-            sleep 1
-          done
-          if [ "$ready" != true ]; then
-            echo 'Appium failed to listen before Simulator boot'
-            tail -n 60 "$appium_log"
-            exit 1
-          fi
-          echo 'Appium is listening; booting the Simulator'
-          node tools/capture_ios_simulator.mjs
+        run: node tools/capture_ios_simulator.mjs
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
