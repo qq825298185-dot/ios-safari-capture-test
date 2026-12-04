@@ -557,7 +557,7 @@ async function landscape(base, label, evidence) {
 }
 
 let preview
-let local = loopback
+let local
 let originalAvailable = true
 try {
   log.xcode = await run('xcodebuild', ['-version'])
@@ -604,7 +604,9 @@ try {
     } finally { await save() }
   }
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
-  const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? (local ? { local, original } : { original }) : { local }) : { original }
+  const sides = {}
+  if (includeLocal && local) sides.local = local
+  if (originalAvailable && caseFilter !== 'local-toolbar') sides.original = original
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
   const steps = ['keyboard-only','text-keyboard'].includes(caseFilter) ? { keyboards } : ['local-toolbar','toolbar-only','menu-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
