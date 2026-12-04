@@ -21,6 +21,7 @@ const targetDevice = process.env.IOS_SIMULATOR_DEVICE || 'iPhone 16'
 const [portraitWidth, portraitHeight] = targetDevice === 'iPhone 17' ? [402, 874] : [393, 852]
 const caseFilter = process.env.CAPTURE_CASE || 'all'
 const includeLocal = process.env.INCLUDE_LOCAL === 'true'
+const focusedRetry = ['text-keyboard', 'menu-only'].includes(caseFilter)
 const relayHeaders = new Set(['range', 'rsc', 'next-router-state-tree', 'next-url',
   'next-router-prefetch', 'next-router-segment-prefetch', 'x-deployment-id', 'if-none-match'])
 const eagerFont = /<link\b(?=[^>]*\brel="preload")(?=[^>]*\bas="font")[^>]*>/gi
@@ -284,14 +285,14 @@ async function closeTip(file, rows, titlePattern) {
 }
 async function openSafari(url) {
   let last
-  for (const [i, timeout] of [45_000, 65_000].entries()) {
+  for (const [i, timeout] of (focusedRetry ? [25_000] : [45_000, 65_000]).entries()) {
     try {
       await run('xcrun', ['simctl', 'openurl', device.udid, url], timeout)
       return
     } catch (e) {
       last = e
       console.log(`Simulator URL dispatch attempt ${i+1} did not return`)
-      if (i === 0) await run('xcrun', ['simctl', 'launch', device.udid, 'com.apple.mobilesafari'], 45_000).catch(() => {})
+      if (i === 0 && !focusedRetry) await run('xcrun', ['simctl', 'launch', device.udid, 'com.apple.mobilesafari'], 45_000).catch(() => {})
       await sleep(1600)
     }
   }
@@ -357,9 +358,10 @@ async function toolbar(base, label, evidence) {
   const addressOnFullBar = r => r.y > .912 && r.y < .953 &&
     r.text.replace(/[^a-z0-9]/gi, '').toLowerCase().includes(installedHost.replace(/[^a-z0-9]/gi,''))
   const looksFull = rows => rows.some(addressOnFullBar)
+  const pageMenu = rows => rows.some(r => /Hide Distracting Items|Translate to English|Hide\s+Tool\s*bar/i.test(r.text))
+  const nativeTap = (x,y) => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'simulator')
   await video(`${label}-safari-toolbar`, async () => {
     await snap(`${prefix}-expanded`)
-    if (caseFilter !== 'menu-only') {
     for (let i = 0; i < 3; i++) {
       try { await swipe(645, 302, 193, '0.38') } catch (err) { console.log(`Toolbar swipe down ${i+1}: ${err.message}`) }
       await sleep(620)
@@ -370,9 +372,10 @@ async function toolbar(base, label, evidence) {
       await sleep(620)
     }
     await snap(`${prefix}-swipe-back`)
-    }
-    const current = await recognize(`${prefix}-${caseFilter === 'menu-only' ? 'expanded' : 'swipe-back'}`)
-    if (caseFilter !== 'menu-only' && !looksFull(current)) {
+    const swipeDown = await recognize(`${prefix}-swipe-down`)
+    const current = await recognize(`${prefix}-swipe-back`)
+    evidence.swipeOCR = { fullAfterScrollDown: looksFull(swipeDown), fullAfterScrollUp: looksFull(current) }
+    if (!looksFull(current)) {
       // Restore from the bottom edge, not the center of the address editor.
       await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .977))
       await sleep(750)
@@ -383,35 +386,45 @@ async function toolbar(base, label, evidence) {
     // Calibrated against the simulator screenshot: Page Menu is centered near (114, 794) on iPhone 16.
     // The next screenshot must display the menu item before it can be used.
     const y = domain ? portraitPoint(domain)[1] : Math.round(portraitHeight * .932)
-    await tap(Math.round(portraitWidth * .29), y)
+    const menuX = Math.round(portraitWidth * .29)
+    await nativeTap(menuX, y).catch(err => console.log(`Page menu tap: ${err.message}`))
     await sleep(850)
     await snap(`${prefix}-page-menu`)
     let options = await recognize(`${prefix}-page-menu`)
+    if (!pageMenu(options)) {
+      await tap(menuX, y).catch(err => console.log(`Page menu physical tap: ${err.message}`))
+      await sleep(650)
+      await snap(`${prefix}-page-menu-retry`)
+      options = await recognize(`${prefix}-page-menu-retry`)
+    }
     let hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
     if (!hide) {
       const more = options.find(r => r.y > .35 && /^(?:more|page settings|more settings)$/i.test(r.text))
       if (more || options.some(r => /Hide Distracting Items|Translate to English/i.test(r.text))) {
         // These menu labels identify the Page Menu. The ellipsis in its bottom-right corner has no OCR label.
         const [mx, my] = more ? portraitPoint(more) : [Math.round(portraitWidth * .881), Math.round(portraitHeight * .945)]
-        await tap(mx, my); await sleep(650)
+        await nativeTap(mx, my).catch(() => tap(mx, my)); await sleep(700)
         await snap(`${prefix}-more`); options = await recognize(`${prefix}-more`)
         hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
       }
     }
     if (!hide) throw new Error('Hide Toolbar not visible in confirmed Safari page menu; see recorded swipe evidence')
-    await tap(...portraitPoint(hide))
+    await nativeTap(...portraitPoint(hide)).catch(() => tap(...portraitPoint(hide)))
     await sleep(1250)
     await snap(`${prefix}-hidden`)
-    await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .978))
+    await nativeTap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .978)).catch(() => {})
     await sleep(1250)
     await snap(`${prefix}-restored`)
-    if (!looksFull(await recognize(`${prefix}-restored`))) {
+    let restored = looksFull(await recognize(`${prefix}-restored`))
+    if (!restored) {
       // Restore by tapping the revealed compact domain, with the height confirmed visually in output.
-      await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .958))
+      await nativeTap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .958)).catch(() => {})
       await sleep(1000)
       await snap(`${prefix}-restored-retry`)
+      restored = looksFull(await recognize(`${prefix}-restored-retry`))
     }
-    evidence.toolbar = { method: 'Safari Page Menu > More > Hide Toolbar; bottom-edge tap to restore (verify visually)', restoredFullAddressOCR: looksFull(await recognize(`${prefix}-restored`)) }
+    evidence.toolbar = { method: 'Safari Page Menu > Hide Toolbar; bottom-edge tap to restore (verify visually)',
+      restoredFullAddressOCR: restored }
     await sleep(650)
   })
 }
@@ -446,8 +459,7 @@ const fields = [
 async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
   const textOnly = caseFilter === 'text-keyboard'
-  const initial = textOnly ? `${contact}#:~:text=${encodeURIComponent(fields[0][1])}` : contact
-  await open(base, initial, textOnly ? /お名前|山田\s*太郎|^CONTACT FORM\b/i : /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
+  await open(base, contact, /^CONTACT\b|お問い合わせ|お名前|山田\s*太郎/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
     const selected = textOnly ? fields.slice(0, 1) : ['keyboard-only','followup'].includes(caseFilter) ? fields.slice(0, 2) : fields
     for (const [kind, labelText, name] of selected) {
@@ -459,13 +471,14 @@ async function keyboards(base, label, evidence) {
         }
         let match
         const checkpoint = `${label}-search-${kind}`
-        for (let page = 0; page < 6; page++) {
+        for (let page = 0; page < (textOnly ? 8 : 6); page++) {
           await snap(checkpoint)
           const rows = await recognize(checkpoint)
-          match = rows.find(row => row.y > .16 && row.y < .84 && name.test(row.text))
+          match = rows.find(row => row.y > .13 && row.y < .84 && name.test(row.text))
           if (match) break
-          try { await swipe(650, 315, 192, '0.38') } catch (err) { console.log(`Field ${kind} scroll retry: ${err.message}`) }
-          await sleep(400)
+          if (textOnly) await snap(`${checkpoint}-${page + 1}`)
+          try { await swipe(643, 360, 191, '0.40') } catch (err) { console.log(`Field ${kind} scroll retry: ${err.message}`) }
+          await sleep(650)
         }
         if (!match) throw new Error(`Field ${kind} placeholder not visible in Safari screenshots`)
         console.log(`${kind}: visible placeholder ${match.text}`)
@@ -573,8 +586,13 @@ try {
         log.cases.local[`preflight${index + 1}Error`] = e.message
       } finally { await writeFile(join(out, 'local-network.json'), JSON.stringify(preview.trace, null, 2) + '\n') }
     }
-    if (!verified) throw new Error('Local Safari did not display the actual journal title; paired recording stopped here')
-    log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
+    if (!verified) {
+      log.cases.local.renderPreflight = 'Local Safari did not display the actual journal title; no local recording'
+      if (caseFilter !== 'menu-only') throw new Error(log.cases.local.renderPreflight)
+      process.exitCode = 1
+    } else {
+      log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
+    }
     await save()
   }
   if (includeLocal && !['preflight','local-toolbar','menu-only'].includes(caseFilter)) {
@@ -586,7 +604,7 @@ try {
     } finally { await save() }
   }
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
-  const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
+  const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? (local ? { local, original } : { original }) : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
   const steps = ['keyboard-only','text-keyboard'].includes(caseFilter) ? { keyboards } : ['local-toolbar','toolbar-only','menu-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
