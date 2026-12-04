@@ -12,6 +12,7 @@ on:
         default: all
         options:
           - all
+          - followup
           - gestures
           - keyboards
           - landscape

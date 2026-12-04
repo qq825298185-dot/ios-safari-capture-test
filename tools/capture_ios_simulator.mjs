@@ -166,7 +166,7 @@ const sim = (command, ...args) => run('xcrun', ['simctl', command, device.udid, 
 const axe = (command, ...args) => run('axe', [command, '--udid', device.udid, ...args], 25_000)
 const snap = file => sim('io', 'screenshot', join(out, `${file}.png`))
 const tap = (x, y) => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'physical')
-const swipe = (from, to) => axe('swipe', '--start-x', '8', '--start-y', String(from), '--end-x', '8', '--end-y', String(to), '--duration', '0.23')
+const swipe = (from, to, x = 8, duration = '0.23') => axe('swipe', '--start-x', String(x), '--start-y', String(from), '--end-x', String(x), '--end-y', String(to), '--duration', duration)
 const tmp = process.env.RUNNER_TEMP || '/tmp'
 const ocrBin = join(tmp, 'eight-safari-ocr')
 const log = { environment: 'Apple iOS Simulator; not a physical iPhone',
@@ -329,6 +329,84 @@ async function gestures(base, label, evidence) {
   })
   evidence.gestures = 'three upward and three downward touches sent; compare native Safari toolbar in video'
 }
+// Compact Safari leaves a small domain indicator below the full address controls.
+// Use visual evidence to decide whether a swipe changed the toolbar; when it does not,
+// record Safari's own Hide Toolbar command and bottom-edge restore separately.
+async function toolbar(base, label, evidence) {
+  await open(base, journal, journalTitle, `${label}-toolbar-journal`)
+  const installedHost = new URL(base).hostname
+  const prefix = `${label}-toolbar`
+  const looksFull = rows => rows.some(r => r.y > .936 && r.y < .972 &&
+    r.text.replace(/\s/g, '').toLowerCase().includes(installedHost))
+  await video(`${label}-safari-toolbar`, async () => {
+    await snap(`${prefix}-expanded`)
+    for (let i = 0; i < 3; i++) {
+      try { await swipe(645, 302, 193, '0.38') } catch (err) { console.log(`Toolbar swipe down ${i+1}: ${err.message}`) }
+      await sleep(620)
+    }
+    await snap(`${prefix}-swipe-down`)
+    for (let i = 0; i < 2; i++) {
+      try { await swipe(338, 555, 193, '0.40') } catch (err) { console.log(`Toolbar swipe back ${i+1}: ${err.message}`) }
+      await sleep(620)
+    }
+    await snap(`${prefix}-swipe-back`)
+    const current = await recognize(`${prefix}-swipe-back`)
+    if (!looksFull(current)) {
+      await tap(Math.round(portraitWidth / 2), portraitHeight - 39)
+      await sleep(750)
+    }
+    await snap(`${prefix}-before-menu`)
+    const before = await recognize(`${prefix}-before-menu`)
+    if (!looksFull(before)) throw new Error('Expanded bottom Safari address bar not detected before fallback')
+    // Icon position is relative to the phone dimensions and an OCR-confirmed bottom URL.
+    const domain = before.find(r => r.y > .936 && r.y < .972 && r.text.replace(/\s/g,'').toLowerCase().includes(installedHost))
+    const [, y] = portraitPoint(domain)
+    await tap(Math.round(portraitWidth * .22), y)
+    await sleep(850)
+    await snap(`${prefix}-page-menu`)
+    let options = await recognize(`${prefix}-page-menu`)
+    let hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
+    if (!hide) {
+      const more = options.find(r => r.y > .35 && /^(?:more|page settings|more settings)$/i.test(r.text))
+      if (more) {
+        await tap(...portraitPoint(more)); await sleep(650)
+        await snap(`${prefix}-more`); options = await recognize(`${prefix}-more`)
+        hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
+      }
+    }
+    if (!hide) throw new Error('Hide Toolbar not visible in confirmed Safari page menu; see recorded swipe evidence')
+    await tap(...portraitPoint(hide))
+    await sleep(1250)
+    await snap(`${prefix}-hidden`)
+    await tap(Math.round(portraitWidth / 2), portraitHeight - 35)
+    await sleep(1250)
+    await snap(`${prefix}-restored`)
+    evidence.toolbar = { method: 'swipes then Safari Hide Toolbar and bottom-edge tap (verify visually)', restoredFullAddressOCR: looksFull(await recognize(`${prefix}-restored`)) }
+    await sleep(650)
+  })
+}
+const keyboardTip = /Speed up your typing|sliding your finger|letters to compose a word/i
+async function clearKeyboardTip(prefix) {
+  await snap(`${prefix}-focus-before`)
+  const rows = await recognize(`${prefix}-focus-before`)
+  const button = rows.find(r => r.y > .60 && /^Continue$/i.test(r.text.trim()))
+  if (!rows.some(r => keyboardTip.test(r.text)) && !button) return 'not observed'
+  // The first iOS keyboard hint is distinct from the Safari bookmarks hint.
+  // Tap only the recognized Continue button or the position from its recorded screenshot.
+  const [x, y] = button ? portraitPoint(button) : [Math.round(portraitWidth / 2), Math.round(portraitHeight * .953)]
+  for (const [i, proceed] of [() => tap(x, y), () => axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')].entries()) {
+    try { await proceed() } catch (err) { console.log(`Keyboard Continue attempt ${i+1}: ${err.message}`) }
+    await sleep(950)
+    const point = `${prefix}-tip-attempt-${i+1}`
+    await snap(point)
+    const after = await recognize(point)
+    if (!after.some(r => keyboardTip.test(r.text) || (r.y > .60 && /^Continue$/i.test(r.text.trim())))) {
+      await snap(`${prefix}-tip-cleared`)
+      return `dismissed (attempt ${i+1})`
+    }
+  }
+  throw new Error('The first-use iOS keyboard Continue hint was not dismissed')
+}
 const fields = [
   ['text', 'お名前', /山田\s*太郎/],
   ['email', 'メールアドレス', /example\s*@\s*[8B]design\.com/i],
@@ -338,7 +416,7 @@ async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
   await open(base, contact, /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
-    for (const [kind, labelText, name] of fields) {
+    for (const [kind, labelText, name] of (caseFilter === 'followup' ? fields.slice(0, 2) : fields)) {
       try {
         // Use a public text fragment as a scroll hint; still verify the field via the screenshot.
         await openSafari(`${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
@@ -361,12 +439,18 @@ async function keyboards(base, label, evidence) {
           await axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')
         }
         await sleep(950)
-        await snap(`${label}-keyboard-${kind}`)
-        evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${label}-keyboard-${kind}.png` }
+        const prefix = `${label}-keyboard-${kind}`
+        const tip = await clearKeyboardTip(prefix)
+        await snap(prefix)
+        const keys = await recognize(prefix)
+        evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${prefix}.png`, iosKeyboardTip: tip,
+          lowerScreenOCR: keys.filter(r => r.y >= .67).map(r => r.text) }
         await sleep(900)
-        // A drag starting above the keyboard can dismiss it with Safari's interactive dismissal.
-        await swipe(375, 710)
-        await sleep(400)
+        if (caseFilter !== 'followup') {
+          // A drag starting above the keyboard can dismiss it with Safari's interactive dismissal.
+          await swipe(375, 710).catch(err => console.log(`Keyboard dismissal: ${err.message}`))
+          await sleep(400)
+        }
       } catch (err) {
         evidence.keyboards[kind] = { error: err.message }
         console.error(err.message)
@@ -445,10 +529,11 @@ try {
   }
   const sides = includeLocal ? (originalAvailable ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (caseFilter !== 'all' && step !== caseFilter) continue
+    if (!['all', 'followup'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
+      if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
       try { console.log(`Start ${label} ${step}`); await fn(base, label, evidence) }
       catch (e) { evidence[`${step}Error`] = e.message; console.error(e.message); process.exitCode = 1 }
