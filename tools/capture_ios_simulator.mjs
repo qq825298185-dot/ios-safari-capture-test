@@ -351,7 +351,7 @@ async function gestures(base, label, evidence) {
 // Use visual evidence to decide whether a swipe changed the toolbar; when it does not,
 // record Safari's own Hide Toolbar command and bottom-edge restore separately.
 async function toolbar(base, label, evidence) {
-  await open(base, journal, journalTitle, `${label}-toolbar-journal`)
+  if (caseFilter !== 'menu-only' || label !== 'local') await open(base, journal, journalTitle, `${label}-toolbar-journal`)
   const installedHost = new URL(base).hostname
   const prefix = `${label}-toolbar`
   const addressOnFullBar = r => r.y > .912 && r.y < .953 &&
@@ -359,6 +359,7 @@ async function toolbar(base, label, evidence) {
   const looksFull = rows => rows.some(addressOnFullBar)
   await video(`${label}-safari-toolbar`, async () => {
     await snap(`${prefix}-expanded`)
+    if (caseFilter !== 'menu-only') {
     for (let i = 0; i < 3; i++) {
       try { await swipe(645, 302, 193, '0.38') } catch (err) { console.log(`Toolbar swipe down ${i+1}: ${err.message}`) }
       await sleep(620)
@@ -369,8 +370,9 @@ async function toolbar(base, label, evidence) {
       await sleep(620)
     }
     await snap(`${prefix}-swipe-back`)
-    const current = await recognize(`${prefix}-swipe-back`)
-    if (!looksFull(current)) {
+    }
+    const current = await recognize(`${prefix}-${caseFilter === 'menu-only' ? 'expanded' : 'swipe-back'}`)
+    if (caseFilter !== 'menu-only' && !looksFull(current)) {
       // Restore from the bottom edge, not the center of the address editor.
       await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .977))
       await sleep(750)
@@ -388,8 +390,10 @@ async function toolbar(base, label, evidence) {
     let hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
     if (!hide) {
       const more = options.find(r => r.y > .35 && /^(?:more|page settings|more settings)$/i.test(r.text))
-      if (more) {
-        await tap(...portraitPoint(more)); await sleep(650)
+      if (more || options.some(r => /Hide Distracting Items|Translate to English/i.test(r.text))) {
+        // These menu labels identify the Page Menu. The ellipsis in its bottom-right corner has no OCR label.
+        const [mx, my] = more ? portraitPoint(more) : [Math.round(portraitWidth * .881), Math.round(portraitHeight * .945)]
+        await tap(mx, my); await sleep(650)
         await snap(`${prefix}-more`); options = await recognize(`${prefix}-more`)
         hide = options.find(r => /hide\s+tool\s*bar/i.test(r.text))
       }
@@ -401,7 +405,13 @@ async function toolbar(base, label, evidence) {
     await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .978))
     await sleep(1250)
     await snap(`${prefix}-restored`)
-    evidence.toolbar = { method: 'swipes then Safari Hide Toolbar and bottom-edge tap (verify visually)', restoredFullAddressOCR: looksFull(await recognize(`${prefix}-restored`)) }
+    if (!looksFull(await recognize(`${prefix}-restored`))) {
+      // Restore by tapping the revealed compact domain, with the height confirmed visually in output.
+      await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .958))
+      await sleep(1000)
+      await snap(`${prefix}-restored-retry`)
+    }
+    evidence.toolbar = { method: 'Safari Page Menu > More > Hide Toolbar; bottom-edge tap to restore (verify visually)', restoredFullAddressOCR: looksFull(await recognize(`${prefix}-restored`)) }
     await sleep(650)
   })
 }
@@ -564,7 +574,7 @@ try {
     log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
     await save()
   }
-  if (includeLocal && !['preflight','local-toolbar'].includes(caseFilter)) {
+  if (includeLocal && !['preflight','local-toolbar','menu-only'].includes(caseFilter)) {
     log.cases.original = {}
     try { await preflight(original, 'original', log.cases.original) } catch (e) {
       log.cases.original.preflightError = e.message
@@ -575,9 +585,9 @@ try {
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
   const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'keyboard-only' ? { keyboards } : ['local-toolbar','toolbar-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = caseFilter === 'keyboard-only' ? { keyboards } : ['local-toolbar','toolbar-only','menu-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (!['all', 'followup', 'local-toolbar', 'toolbar-only', 'keyboard-only'].includes(caseFilter) && step !== caseFilter) continue
+    if (!['all', 'followup', 'local-toolbar', 'toolbar-only', 'keyboard-only', 'menu-only'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
       if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
