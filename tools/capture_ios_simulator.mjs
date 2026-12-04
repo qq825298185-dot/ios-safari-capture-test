@@ -7,6 +7,9 @@ import { resolve, join } from 'node:path'
 import { createServer } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { createHash } from 'node:crypto'
+import { setDefaultResultOrder } from 'node:dns'
+
+setDefaultResultOrder('ipv4first')
 
 const out = resolve('evidence/ios-simulator')
 const original = 'https://eightdesign.co.jp'
@@ -26,16 +29,31 @@ async function connectLocalPreview() {
   const secret = process.env.EIGHT_PREVIEW_HANDOFF
   if (!secret) throw new Error('The authenticated local preview handoff is missing')
   let remote
+  try { remote = new URL(secret) } catch { throw new Error('Private handoff address is invalid') }
+  if (remote.protocol !== 'https:' || !/^\/__eight_audit\/[\w-]+$/.test(remote.pathname))
+    throw new Error('Private handoff address is invalid')
   let cookie
-  try {
-    remote = new URL(secret)
-    if (remote.protocol !== 'https:' || !/^\/__eight_audit\/[\w-]+$/.test(remote.pathname)) throw new Error()
-    const response = await fetch(remote, { redirect: 'manual', signal: AbortSignal.timeout(20_000),
-      headers: { 'ngrok-skip-browser-warning': '1' } })
-    if (response.status !== 303) throw new Error()
-    cookie = response.headers.get('set-cookie')?.split(';', 1)[0]
-    if (!/^__Host-eight_audit=[\w-]+$/.test(cookie)) throw new Error()
-  } catch { throw new Error('Private Windows preview handoff did not authenticate') }
+  let lastError = 'no HTTP response'
+  for (const budget of [32_000, 45_000, 50_000]) {
+    let response
+    try {
+      response = await fetch(remote, { redirect: 'manual', signal: AbortSignal.timeout(budget),
+        headers: { 'ngrok-skip-browser-warning': '1' } })
+    } catch (err) {
+      lastError = [err.name, err.cause?.code].filter(Boolean).join('/')
+      console.log(`Private handoff connection attempt: ${lastError}`)
+      continue
+    }
+    if (response.status === 303) {
+      cookie = response.headers.get('set-cookie')?.split(';', 1)[0]
+      if (!/^__Host-eight_audit=[\w-]+$/.test(cookie)) throw new Error('Private handoff omitted the authenticated cookie')
+      break
+    }
+    lastError = `HTTP ${response.status}`
+    console.log(`Private handoff received ${lastError}`)
+    if (response.status >= 400 && response.status < 500) break
+  }
+  if (!cookie) throw new Error(`Private Windows preview handoff did not authenticate (${lastError})`)
   const trace = []
   const server = createServer((req, res) => {
     const path = req.url?.split('?', 1)[0] || '/'
@@ -519,7 +537,7 @@ try {
     log.cases.local.renderPreflight = 'Safari displayed connectivity marker and actual journal title'
     await save()
   }
-  if (includeLocal && caseFilter !== 'preflight') {
+  if (includeLocal && !['preflight','local-toolbar'].includes(caseFilter)) {
     log.cases.original = {}
     try { await preflight(original, 'original', log.cases.original) } catch (e) {
       log.cases.original.preflightError = e.message
@@ -527,11 +545,12 @@ try {
       process.exitCode = 1
     } finally { await save() }
   }
-  const sides = includeLocal ? (originalAvailable ? { local, original } : { local }) : { original }
+  if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
+  const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = caseFilter === 'local-toolbar' ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (!['all', 'followup'].includes(caseFilter) && step !== caseFilter) continue
+    if (!['all', 'followup', 'local-toolbar'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
       if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
