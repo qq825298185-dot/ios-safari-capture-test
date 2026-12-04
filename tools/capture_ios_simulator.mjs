@@ -414,7 +414,8 @@ async function clearKeyboardTip(prefix) {
   // The first iOS keyboard hint is distinct from the Safari bookmarks hint.
   // Tap only the recognized Continue button or the position from its recorded screenshot.
   const [x, y] = button ? portraitPoint(button) : [Math.round(portraitWidth / 2), Math.round(portraitHeight * .953)]
-  for (const [i, proceed] of [() => tap(x, y), () => axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')].entries()) {
+  for (const [i, proceed] of [() => axe('tap', '-x', String(x), '-y', String(y), '--tap-style', 'simulator'),
+    () => tap(x, y), () => axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')].entries()) {
     try { await proceed() } catch (err) { console.log(`Keyboard Continue attempt ${i+1}: ${err.message}`) }
     await sleep(950)
     const point = `${prefix}-tip-attempt-${i+1}`
@@ -436,11 +437,13 @@ async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
   await open(base, contact, /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
-    for (const [kind, labelText, name] of (caseFilter === 'followup' ? fields.slice(0, 2) : fields)) {
+    for (const [kind, labelText, name] of (['keyboard-only','followup'].includes(caseFilter) ? fields.slice(0, 2) : fields)) {
       try {
         // Use a public text fragment as a scroll hint; still verify the field via the screenshot.
-        await openSafari(`${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
-        await sleep(1600)
+        if (kind !== 'text' || caseFilter !== 'keyboard-only') {
+          await openSafari(`${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
+          await sleep(1600)
+        }
         let match
         const checkpoint = `${label}-search-${kind}`
         for (let page = 0; page < 6; page++) {
@@ -455,18 +458,40 @@ async function keyboards(base, label, evidence) {
         console.log(`${kind}: visible placeholder ${match.text}`)
         // Only tap the matching, previously verified placeholder. Never type, press Return or submit.
         const [x, y] = portraitPoint(match)
-        try { await tap(Math.min(portraitWidth - 57, x + 33), y) } catch {
-          await axe('tap', '-x', String(x), '-y', String(y), '--hold', '0.08')
-        }
-        await sleep(950)
         const prefix = `${label}-keyboard-${kind}`
-        const tip = await clearKeyboardTip(prefix)
-        await snap(prefix)
-        const keys = await recognize(prefix)
-        evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${prefix}.png`, iosKeyboardTip: tip,
-          lowerScreenOCR: keys.filter(r => r.y >= .67).map(r => r.text) }
+        const hostText = new URL(base).hostname.replace(/[^a-z0-9]/gi, '').toLowerCase()
+        const softwareKeys = rows => {
+          const lower = rows.filter(r => r.y >= .65)
+          const keyText = lower.map(r => r.text).join(' ').replace(/\s/g,'').toLowerCase()
+          const ordinaryBottomBar = lower.some(r => r.y > .912 && r.y < .953 &&
+            r.text.replace(/[^a-z0-9]/gi,'').toLowerCase().includes(hostText))
+          return !ordinaryBottomBar && (/qwert|asdfg|zxcvb|123|space|[a-z]\s*@/i.test(keyText))
+        }
+        const touchChoices = [
+          () => axe('tap', '-x', String(x), '-y', String(y + 2), '--tap-style', 'simulator'),
+          () => tap(Math.round(portraitWidth * .46), y + 3),
+          () => axe('tap', '-x', String(x), '-y', String(y + 5), '--hold', '0.10'),
+        ]
+        let tip = 'not observed'
+        let keys = []
+        let caption = ''
+        for (const [i, action] of touchChoices.entries()) {
+          try { await action() } catch (err) { console.log(`Keyboard ${kind} focus attempt ${i+1}: ${err.message}`) }
+          await sleep(1200)
+          caption = `${prefix}-capture-${i+1}`
+          await snap(caption)
+          const visible = await recognize(caption)
+          if (visible.some(r => keyboardTip.test(r.text) || (r.y > .60 && /^Continue$/i.test(r.text.trim()))))
+            tip = await clearKeyboardTip(prefix)
+          await snap(prefix)
+          keys = await recognize(prefix)
+          if (softwareKeys(keys)) break
+        }
+        evidence.keyboards[kind] = { observedPlaceholder: match.text, screen: `${prefix}.png`, checkpoint: `${caption}.png`, iosKeyboardTip: tip,
+          possibleSoftwareKeys: softwareKeys(keys), lowerScreenOCR: keys.filter(r => r.y >= .67).map(r => r.text) }
+        if (!softwareKeys(keys)) process.exitCode = 1
         await sleep(900)
-        if (caseFilter !== 'followup') {
+        if (!['followup','keyboard-only'].includes(caseFilter)) {
           // A drag starting above the keyboard can dismiss it with Safari's interactive dismissal.
           await swipe(375, 710).catch(err => console.log(`Keyboard dismissal: ${err.message}`))
           await sleep(400)
@@ -550,9 +575,9 @@ try {
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
   const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = ['local-toolbar','toolbar-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = caseFilter === 'keyboard-only' ? { keyboards } : ['local-toolbar','toolbar-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (!['all', 'followup', 'local-toolbar', 'toolbar-only'].includes(caseFilter) && step !== caseFilter) continue
+    if (!['all', 'followup', 'local-toolbar', 'toolbar-only', 'keyboard-only'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
       if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
