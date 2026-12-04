@@ -354,8 +354,9 @@ async function toolbar(base, label, evidence) {
   await open(base, journal, journalTitle, `${label}-toolbar-journal`)
   const installedHost = new URL(base).hostname
   const prefix = `${label}-toolbar`
-  const looksFull = rows => rows.some(r => r.y > .936 && r.y < .972 &&
-    r.text.replace(/\s/g, '').toLowerCase().includes(installedHost))
+  const addressOnFullBar = r => r.y > .912 && r.y < .953 &&
+    r.text.replace(/[^a-z0-9]/gi, '').toLowerCase().includes(installedHost.replace(/[^a-z0-9]/gi,''))
+  const looksFull = rows => rows.some(addressOnFullBar)
   await video(`${label}-safari-toolbar`, async () => {
     await snap(`${prefix}-expanded`)
     for (let i = 0; i < 3; i++) {
@@ -370,16 +371,17 @@ async function toolbar(base, label, evidence) {
     await snap(`${prefix}-swipe-back`)
     const current = await recognize(`${prefix}-swipe-back`)
     if (!looksFull(current)) {
-      await tap(Math.round(portraitWidth / 2), portraitHeight - 39)
+      // Restore from the bottom edge, not the center of the address editor.
+      await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .977))
       await sleep(750)
     }
     await snap(`${prefix}-before-menu`)
     const before = await recognize(`${prefix}-before-menu`)
-    if (!looksFull(before)) throw new Error('Expanded bottom Safari address bar not detected before fallback')
-    // Icon position is relative to the phone dimensions and an OCR-confirmed bottom URL.
-    const domain = before.find(r => r.y > .936 && r.y < .972 && r.text.replace(/\s/g,'').toLowerCase().includes(installedHost))
-    const [, y] = portraitPoint(domain)
-    await tap(Math.round(portraitWidth * .22), y)
+    const domain = before.find(addressOnFullBar)
+    // Calibrated against the simulator screenshot: Page Menu is centered near (114, 794) on iPhone 16.
+    // The next screenshot must display the menu item before it can be used.
+    const y = domain ? portraitPoint(domain)[1] : Math.round(portraitHeight * .932)
+    await tap(Math.round(portraitWidth * .29), y)
     await sleep(850)
     await snap(`${prefix}-page-menu`)
     let options = await recognize(`${prefix}-page-menu`)
@@ -396,7 +398,7 @@ async function toolbar(base, label, evidence) {
     await tap(...portraitPoint(hide))
     await sleep(1250)
     await snap(`${prefix}-hidden`)
-    await tap(Math.round(portraitWidth / 2), portraitHeight - 35)
+    await tap(Math.round(portraitWidth / 2), Math.round(portraitHeight * .978))
     await sleep(1250)
     await snap(`${prefix}-restored`)
     evidence.toolbar = { method: 'swipes then Safari Hide Toolbar and bottom-edge tap (verify visually)', restoredFullAddressOCR: looksFull(await recognize(`${prefix}-restored`)) }
@@ -548,9 +550,9 @@ try {
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
   const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'local-toolbar' ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = ['local-toolbar','toolbar-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (!['all', 'followup', 'local-toolbar'].includes(caseFilter) && step !== caseFilter) continue
+    if (!['all', 'followup', 'local-toolbar', 'toolbar-only'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
       if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
