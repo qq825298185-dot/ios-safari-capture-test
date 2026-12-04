@@ -17,6 +17,7 @@ on:
           - toolbar-only
           - menu-only
           - keyboard-only
+          - text-keyboard
           - gestures
           - keyboards
           - landscape

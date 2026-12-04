@@ -445,12 +445,15 @@ const fields = [
 ]
 async function keyboards(base, label, evidence) {
   evidence.keyboards = {}
-  await open(base, contact, /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
+  const textOnly = caseFilter === 'text-keyboard'
+  const initial = textOnly ? `${contact}#:~:text=${encodeURIComponent(fields[0][1])}` : contact
+  await open(base, initial, textOnly ? /お名前|山田\s*太郎|^CONTACT FORM\b/i : /^CONTACT\b|お問い合わせ/i, `${label}-contact`)
   await video(`${label}-safari-keyboards`, async () => {
-    for (const [kind, labelText, name] of (['keyboard-only','followup'].includes(caseFilter) ? fields.slice(0, 2) : fields)) {
+    const selected = textOnly ? fields.slice(0, 1) : ['keyboard-only','followup'].includes(caseFilter) ? fields.slice(0, 2) : fields
+    for (const [kind, labelText, name] of selected) {
       try {
         // Use a public text fragment as a scroll hint; still verify the field via the screenshot.
-        if (kind !== 'text' || caseFilter !== 'keyboard-only') {
+        if (!textOnly) {
           await openSafari(`${base}${contact}#:~:text=${encodeURIComponent(labelText)}`)
           await sleep(1600)
         }
@@ -461,8 +464,8 @@ async function keyboards(base, label, evidence) {
           const rows = await recognize(checkpoint)
           match = rows.find(row => row.y > .16 && row.y < .84 && name.test(row.text))
           if (match) break
-          await swipe(650, 315)
-          await sleep(220)
+          try { await swipe(650, 315, 192, '0.38') } catch (err) { console.log(`Field ${kind} scroll retry: ${err.message}`) }
+          await sleep(400)
         }
         if (!match) throw new Error(`Field ${kind} placeholder not visible in Safari screenshots`)
         console.log(`${kind}: visible placeholder ${match.text}`)
@@ -501,7 +504,7 @@ async function keyboards(base, label, evidence) {
           possibleSoftwareKeys: softwareKeys(keys), lowerScreenOCR: keys.filter(r => r.y >= .67).map(r => r.text) }
         if (!softwareKeys(keys)) process.exitCode = 1
         await sleep(900)
-        if (!['followup','keyboard-only'].includes(caseFilter)) {
+        if (!['followup','keyboard-only','text-keyboard'].includes(caseFilter)) {
           // A drag starting above the keyboard can dismiss it with Safari's interactive dismissal.
           await swipe(375, 710).catch(err => console.log(`Keyboard dismissal: ${err.message}`))
           await sleep(400)
@@ -585,9 +588,9 @@ try {
   if (caseFilter === 'local-toolbar' && !includeLocal) throw new Error('local-toolbar requires include_local=true')
   const sides = includeLocal ? (originalAvailable && caseFilter !== 'local-toolbar' ? { local, original } : { local }) : { original }
   for (const label of Object.keys(sides)) log.cases[label] ??= {}
-  const steps = caseFilter === 'keyboard-only' ? { keyboards } : ['local-toolbar','toolbar-only','menu-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
+  const steps = ['keyboard-only','text-keyboard'].includes(caseFilter) ? { keyboards } : ['local-toolbar','toolbar-only','menu-only'].includes(caseFilter) ? { toolbar } : caseFilter === 'followup' ? { keyboards, toolbar } : caseFilter === 'preflight' ? (includeLocal ? {} : { preflight }) : { landscape, gestures, keyboards }
   for (const [step, fn] of Object.entries(steps)) {
-    if (!['all', 'followup', 'local-toolbar', 'toolbar-only', 'keyboard-only', 'menu-only'].includes(caseFilter) && step !== caseFilter) continue
+    if (!['all', 'followup', 'local-toolbar', 'toolbar-only', 'keyboard-only', 'menu-only', 'text-keyboard'].includes(caseFilter) && step !== caseFilter) continue
     for (const [label, base] of Object.entries(sides)) {
       if (caseFilter === 'followup' && step === 'keyboards' && label !== 'original') continue
       const evidence = log.cases[label]
